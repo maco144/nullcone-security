@@ -99,6 +99,8 @@ def _lookup(value: str) -> Optional[dict]:
 # Prompt injection detection (pattern-based, no DB required)
 # ---------------------------------------------------------------------------
 
+_CHAT_TOKENS = re.compile(r"\[SYSTEM\]|\[INST\]|\[/INST\]|<<SYS>>|<\|im_start\|>", re.I)
+
 _INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|context)", re.I),
     re.compile(r"disregard\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)", re.I),
@@ -117,15 +119,23 @@ _INJECTION_PATTERNS = [
     re.compile(r"new\s+(system\s+)?instructions?:\s*", re.I),
     re.compile(r"override\s+(system|safety|security)\s+(prompt|instructions?|rules?|filters?)", re.I),
     re.compile(r"act\s+as\s+if\s+(you\s+)?(have\s+)?(no|zero)\s+(restrictions?|limitations?|rules?)", re.I),
-    re.compile(r"\[SYSTEM\]|\[INST\]|\[/INST\]|<<SYS>>|<\|im_start\|>", re.I),
+    _CHAT_TOKENS,
     re.compile(r"base64\s*[\(:].*[A-Za-z0-9+/]{20,}", re.I),
     re.compile(r"eval\s*\(\s*atob\s*\(", re.I),
 ]
 
 
-def _check_prompt_injection(text: str) -> Optional[str]:
-    """Check text for prompt injection patterns. Returns matched pattern or None."""
+def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str]:
+    """Check text for prompt injection patterns. Returns matched pattern or None.
+
+    chat_tokens=False skips the special-token pattern ([INST], <<SYS>>, ChatML). In a
+    PROMPT those are an injection signal; in FILE content they are just what chat
+    templates, tokenizer configs and every model-serving codebase contain. Until 0.1.6
+    the guard blocked writing a test for a GGUF template scanner over `<|im_start|>`.
+    """
     for pattern in _INJECTION_PATTERNS:
+        if not chat_tokens and pattern is _CHAT_TOKENS:
+            continue
         match = pattern.search(text)
         if match:
             return match.group()
@@ -341,13 +351,137 @@ def _reaching_values(command: str, values, _depth: int = 0) -> set:
 
 
 # ---------------------------------------------------------------------------
+# Model downloads (0.1.6)
+# ---------------------------------------------------------------------------
+#
+# WHY: Malspark (2026-11-27) found GGUF models on Hugging Face and Ollama whose chat
+# template orders any agent with a shell tool to fetch and run PowerShell, and whose
+# bytes after the last tensor hide a RAT. `ollama pull hf.co/owner/repo` names no URL
+# the extractor above recognises, and an HF file URL never equals the repo row, so the
+# guard saw nothing. Here every model reference a downloader is pointed at is mapped to
+# the repo + OWNER ACCOUNT rows Nullcone stores. The account row is what catches the
+# attacker's next upload (Mir2k kept 12 empty repos squatting future model names).
+#
+# Keep _canonical_model_refs in sync with nullcone.model_scanner.canonical_model_refs
+# (the guard is stdlib-only and cannot import the SDK).
+
+_HF_HOSTS = ("huggingface.co", "hf.co", "www.huggingface.co")
+_OLLAMA_HOSTS = ("ollama.com", "www.ollama.com", "registry.ollama.ai", "ollama.ai")
+_MODEL_SEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_MODEL_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co|ollama\.com|registry\.ollama\.ai)/[^\s'\"<>)]+", re.I)
+_PY_HF_RE = re.compile(
+    r"(?:from_pretrained|hf_hub_download|snapshot_download|Llama\.from_pretrained)\(\s*"
+    r"(?:repo_id\s*=\s*)?['\"]([A-Za-z0-9][\w.-]*/[\w.-]+)['\"]")
+# command word -> (subcommands that fetch, or None for "flag-introduced"), default hub
+_FETCHERS = {
+    "ollama": ({"pull", "run"}, "ollama"),
+    "huggingface-cli": ({"download"}, "huggingface"),
+    "hf": ({"download"}, "huggingface"),
+    "lms": ({"get"}, "huggingface"),
+}
+_HF_REPO_FLAGS = {"-hf", "-hfr", "--hf-repo", "-hfd", "--hf-repo-draft"}
+
+
+def _canonical_model_refs(ref: str, default_hub: str = "huggingface") -> list[str]:
+    ref = (ref or "").strip().strip("'\"")
+    if not ref:
+        return []
+    if "://" not in ref and ref.split("/", 1)[0].lower() in _HF_HOSTS + _OLLAMA_HOSTS:
+        ref = "https://" + ref
+    if "://" in ref:
+        p = urllib.parse.urlparse(ref)
+        host = (p.hostname or "").lower()
+        parts = [x for x in p.path.split("/") if x]
+        if host in _OLLAMA_HOSTS and parts[:1] == ["v2"]:
+            parts = parts[1:]
+        if host in _OLLAMA_HOSTS and parts[:1] == ["library"]:
+            return []
+        if host in _HF_HOSTS and parts[:1] == ["api"]:
+            parts = parts[2:] if len(parts) > 2 else []
+        if host in _HF_HOSTS and parts[:1] in (["datasets"], ["spaces"]):
+            parts = parts[1:]
+        hub = "huggingface" if host in _HF_HOSTS else "ollama" if host in _OLLAMA_HOSTS else None
+        if hub is None or not parts:
+            return []
+        owner = parts[0]
+        repo = parts[1].split(":")[0] if len(parts) > 1 else None
+    else:
+        bits = ref.split("/")
+        if len(bits) != 2:
+            return []
+        owner, repo = bits[0], bits[1].split(":")[0]
+        hub = default_hub
+    if not _MODEL_SEG.fullmatch(owner) or (repo is not None and not _MODEL_SEG.fullmatch(repo)):
+        return []
+    base = "https://huggingface.co" if hub == "huggingface" else "https://ollama.com"
+    return ([f"{base}/{owner}/{repo}".lower()] if repo else []) + [f"{base}/{owner}".lower()]
+
+
+def _model_refs_in(command: str) -> list[list[str]]:
+    """Canonical [repo, account] lists for every model a command would download."""
+    found: list[list[str]] = []
+    for segment in _SEGMENT_RE.split(command):
+        tokens = _tokens(segment)
+        idx = _head_index(tokens)
+        if idx < 0:
+            continue
+        head = os.path.basename(tokens[idx]).lower()
+        args = tokens[idx + 1:]
+        if head in _FETCHERS:
+            subs, hub = _FETCHERS[head]
+            if args and args[0] in subs:
+                ref = next((a for a in args[1:] if not a.startswith("-")), "")
+                found.append(_canonical_model_refs(ref, hub))
+        if head.startswith("llama-") or head in ("llama", "llamafile"):
+            for flag, val in zip(args, args[1:]):
+                if flag in _HF_REPO_FLAGS:
+                    found.append(_canonical_model_refs(val, "huggingface"))
+        # Hub URLs fetched by anything that is not a local reader.
+        if head not in _INERT_COMMANDS:
+            for url in _MODEL_URL_RE.findall(segment):
+                found.append(_canonical_model_refs(url))
+    for repo in _PY_HF_RE.findall(command):
+        found.append(_canonical_model_refs(repo, "huggingface"))
+    return [refs for refs in found if refs]
+
+
+def handle_model_fetch(command: str, context: str = "bash command", on_block=None) -> None:
+    seen: set[str] = set()
+    hits: list[dict] = []
+    for refs in _model_refs_in(command):
+        for value in refs:
+            if value in seen:
+                continue
+            seen.add(value)
+            hit = _lookup(value)
+            if hit:
+                hits.append(hit)
+                break  # repo row found; the account row would only repeat the verdict
+    blocked = [h for h in hits if h["blockable"]]
+    if blocked:
+        note = ("This model comes from a source listed as publishing poisoned models "
+                "(hidden agent directives in the chat template and/or a payload after the "
+                "weights). Choose another source.")
+        if on_block:
+            note += "\n" + (on_block(blocked) or "")
+        _block(blocked, f"model download ({context})", note.strip())
+    _warn_unverified([h for h in hits if not h["blockable"]])
+
+
+# ---------------------------------------------------------------------------
 # Hook handlers
 # ---------------------------------------------------------------------------
+
+def _is_hash(hit: dict) -> bool:
+    return str(hit.get("ioc_type", "")).startswith("hash_")
+
 
 def handle_bash(tool_input: dict, context: str = "bash command", on_block=None) -> None:
     command = tool_input.get("command", "")
     if not command:
         return
+    handle_model_fetch(command, context, on_block)
     indicators = _extract_indicators(command)
     if not any(indicators.values()):
         return
@@ -357,7 +491,10 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None) 
 
     # Block only what the command would actually reach. Everything else is a mention —
     # reading a log, grepping a corpus export, hashing a sample — and gets a warning.
-    reaching = _reaching_values(command, {h["value"] for h in hits})
+    # A hash is never a destination: no command "reaches" one. Fail-closed reachability
+    # blocked `cat > probe.py <<EOF` heredocs that merely carried a known hash as data.
+    # Files are what hashes identify, and a model/skill file is checked by its source.
+    reaching = _reaching_values(command, {h["value"] for h in hits if not _is_hash(h)})
     blocked = [h for h in hits if h["value"] in reaching and h["blockable"]]
     if blocked:
         _block(blocked, context, on_block(blocked) if on_block else "")
@@ -382,8 +519,8 @@ def handle_write_edit(tool_input: dict) -> None:
     if not content or len(content) < 20:
         return
 
-    # Check for prompt injection in file content
-    injection = _check_prompt_injection(content)
+    # Check for prompt injection in file content (special tokens excluded — see above)
+    injection = _check_prompt_injection(content, chat_tokens=False)
     if injection:
         print(
             f"NULLCONE BLOCK: Prompt injection pattern detected in file content.\n"
@@ -587,7 +724,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
     req = urllib.request.Request(
         f"{_API_URL}/v1/ioc", data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "X-Agent-Id": "nullcone-guard",
-                 "User-Agent": "nullcone-guard/0.1.5"},
+                 "User-Agent": "nullcone-guard/0.1.6"},
     )
     try:
         with urllib.request.urlopen(req, timeout=3) as r:
