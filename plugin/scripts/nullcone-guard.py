@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import urllib.error
 import urllib.parse
@@ -418,32 +419,222 @@ def _canonical_model_refs(ref: str, default_hub: str = "huggingface") -> list[st
     return ([f"{base}/{owner}/{repo}".lower()] if repo else []) + [f"{base}/{owner}".lower()]
 
 
-def _model_refs_in(command: str) -> list[list[str]]:
-    """Canonical [repo, account] lists for every model a command would download."""
-    found: list[list[str]] = []
-    for segment in _SEGMENT_RE.split(command):
-        tokens = _tokens(segment)
-        idx = _head_index(tokens)
-        if idx < 0:
+# 0.1.7 — reach vs mention for model references. 0.1.6 split on every newline and called any
+# hub URL under a non-inert command word a download, so heredoc text, `git commit -m "…url…"`
+# and `python3 -c "print(url)"` all blocked — including a memory note recording that a model
+# was still live. A hub URL now counts only where something fetches it:
+#   network clients (curl, wget…) and git clone/fetch/pull      → their URLs
+#   shell code (bash -c, bash <<EOF, ssh's remote command)       → parsed again as commands
+#   interpreter code (python -c / python - <<EOF / node -e …)    → URLs only if the code calls a
+#                                                                   fetch API
+#   heredocs fed to cat/tee and other inert readers              → data, never a fetch
+#   anything unrecognised                                         → fails closed, and a nested
+#                                                                   fetcher (docker exec c ollama
+#                                                                   pull …) is parsed from there
+
+_NET_FETCHERS = frozenset({"curl", "wget", "aria2c", "axel", "http", "https", "xh", "httpie",
+                           "lwp-request", "lwp-download", "fetch", "scp", "rsync"})
+_GIT_FETCH = frozenset({"clone", "fetch", "pull", "submodule", "lfs", "ls-remote", "archive"})
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
+_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?|node|nodejs|deno|bun|ruby|perl|php"
+                        r"|pwsh|powershell(?:\.exe)?|rscript|julia|uv|uvx)$")
+_CODE_FLAGS = {"-c", "-e", "--eval", "-command", "-Command", "-r"}
+# Code that can open a connection. Its presence makes every hub URL in the code count.
+# Bare tool names (curl, wget, ollama) are left out: prose says them; code that runs them
+# goes through subprocess / os.system / child_process, which are here.
+_FETCH_API_RE = re.compile(
+    r"urlopen|urlretrieve|urllib|requests\.|\bhttpx\b|aiohttp|http\.client|\bfetch\s*\(|axios|"
+    r"Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b|WebClient|Download(?:File|String)|"
+    r"hf_hub_download|snapshot_download|from_pretrained|huggingface_hub|"
+    r"subprocess|os\.system|Popen|LWP::|Net::HTTP|open-uri|file_get_contents|"
+    r"socket\.|child_process|\bexec\s*\(", re.I)
+# Commands that carry text, never fetch: version control bookkeeping, issue trackers, our CLI.
+_MENTION_COMMANDS = frozenset({"gh", "glab", "nullcone", "tee", "touch", "mkdir", "cp", "mv",
+                               "rm", "ln", "chmod", "chown", "true", "false", "test", "["})
+_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HD_MARK = "__NCHEREDOC{}__"
+
+
+def _split_heredocs(command: str):
+    """(command with heredoc bodies replaced by markers, [bodies]). Unterminated → as-is."""
+    out, bodies = [], []
+    lines = command.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        pending = []
+
+        def mark(m):
+            if m.start() > 0 and line[m.start() - 1] == "<":      # <<< here-string
+                return m.group(0)
+            pending.append((m.group(1) == "-", m.group(3)))
+            bodies.append("")
+            return " " + _HD_MARK.format(len(bodies) - 1) + " "
+        line2 = _HEREDOC_RE.sub(mark, line)
+        out.append(line2)
+        i += 1
+        first = len(bodies) - len(pending)
+        for k, (strip_tabs, delim) in enumerate(pending):
+            buf = []
+            while i < len(lines):
+                ln = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if ln.strip() == delim:
+                    break
+                buf.append(lines[i - 1])
+            else:
+                return command, []                                  # unterminated: no change
+            bodies[first + k] = "\n".join(buf)
+    return "\n".join(out), bodies
+
+
+def _segments(text: str):
+    """Split on unquoted ; & | newlines (and command substitutions, which run even inside
+    double quotes). None when quotes don't balance — the caller falls back to fail-closed."""
+    segs, cur, q, i = [], [], None, 0
+    while i < len(text):
+        ch = text[i]
+        if q == "'":
+            cur.append(ch)
+            if ch == "'":
+                q = None
+        elif q == '"':
+            if ch == "\\" and i + 1 < len(text):
+                cur.append(text[i:i + 2]); i += 2; continue
+            if text.startswith("$(", i) or ch == "`":
+                segs.append("".join(cur)); cur = []; i += 2 if ch == "$" else 1; continue
+            cur.append(ch)
+            if ch == '"':
+                q = None
+        else:
+            if ch == "\\" and i + 1 < len(text):
+                cur.append(text[i:i + 2]); i += 2; continue
+            if ch in "'\"":
+                q = ch; cur.append(ch)
+            elif ch in ";&|\n`" or text.startswith("$(", i):
+                segs.append("".join(cur)); cur = []
+                i += 2 if text.startswith("$(", i) else 1
+                continue
+            else:
+                cur.append(ch)
+        i += 1
+    if q:
+        return None
+    segs.append("".join(cur))
+    return [x for x in segs if x.strip()]
+
+
+def _qtokens(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return _tokens(segment)
+
+
+def _hub_urls(text: str) -> list[list[str]]:
+    return [_canonical_model_refs(u) for u in _MODEL_URL_RE.findall(text)]
+
+
+def _code_refs(code: str) -> list[list[str]]:
+    """Interpreter source: hub URLs count only if the code can fetch."""
+    found = [_canonical_model_refs(r, "huggingface") for r in _PY_HF_RE.findall(code)]
+    if _FETCH_API_RE.search(code):
+        found += _hub_urls(code)
+    return found
+
+
+def _strip_data_heredocs(command: str) -> str:
+    """The command with heredoc bodies fed to inert readers/writers (cat > f <<EOF) removed.
+    Other bodies are kept, appended as lines, so the general reach check still sees them."""
+    text, bodies = _split_heredocs(command)
+    if not bodies:
+        return command
+    segs = _segments(text)
+    if segs is None:
+        return command
+    keep = []
+    for seg in segs:
+        ids = [int(m) for m in re.findall(r"__NCHEREDOC(\d+)__", seg)]
+        if not ids:
             continue
-        head = os.path.basename(tokens[idx]).lower()
-        args = tokens[idx + 1:]
-        if head in _FETCHERS:
-            subs, hub = _FETCHERS[head]
-            if args and args[0] in subs:
-                ref = next((a for a in args[1:] if not a.startswith("-")), "")
-                found.append(_canonical_model_refs(ref, hub))
-        if head.startswith("llama-") or head in ("llama", "llamafile"):
-            for flag, val in zip(args, args[1:]):
-                if flag in _HF_REPO_FLAGS:
-                    found.append(_canonical_model_refs(val, "huggingface"))
-        # Hub URLs fetched by anything that is not a local reader.
-        if head not in _INERT_COMMANDS:
-            for url in _MODEL_URL_RE.findall(segment):
-                found.append(_canonical_model_refs(url))
-    for repo in _PY_HF_RE.findall(command):
-        found.append(_canonical_model_refs(repo, "huggingface"))
+        toks = _qtokens(re.sub(r"__NCHEREDOC\d+__", "", seg))
+        i = _head_index(toks)
+        head = os.path.basename(toks[i]).lower() if i >= 0 else ""
+        if head not in _INERT_COMMANDS and head not in _MENTION_COMMANDS:
+            keep += [bodies[k] for k in ids]
+    return "\n".join([re.sub(r"__NCHEREDOC\d+__", "", text)] + keep)
+
+
+def _model_refs_in(command: str, _depth: int = 0) -> list[list[str]]:
+    """Canonical [repo, account] lists for every model a command would download."""
+    if _depth > _MAX_DEPTH:
+        return [r for r in _hub_urls(command) if r]                 # too deep — fail closed
+    text, bodies = _split_heredocs(command)
+    segs = _segments(text)
+    if segs is None:                                                # unbalanced quotes
+        return [r for r in _hub_urls(command) + [_canonical_model_refs(x, "huggingface")
+                for x in _PY_HF_RE.findall(command)] if r]
+    found: list[list[str]] = []
+    for segment in segs:
+        body = "\n".join(bodies[int(m)] for m in re.findall(r"__NCHEREDOC(\d+)__", segment))
+        segment = re.sub(r"__NCHEREDOC\d+__", "", segment)
+        found += _segment_refs(segment, body, _depth)
     return [refs for refs in found if refs]
+
+
+def _segment_refs(segment: str, body: str, depth: int) -> list[list[str]]:
+    tokens = _qtokens(segment)
+    idx = _head_index(tokens)
+    if idx < 0:
+        return []
+    head = os.path.basename(tokens[idx]).lower()
+    args = tokens[idx + 1:]
+    found: list[list[str]] = []
+
+    if head in _FETCHERS:
+        subs, hub = _FETCHERS[head]
+        if args and args[0] in subs:
+            ref = next((a for a in args[1:] if not a.startswith("-")), "")
+            found.append(_canonical_model_refs(ref, hub))
+        return found
+    if head.startswith("llama-") or head in ("llama", "llamafile"):
+        for flag, val in zip(args, args[1:]):
+            if flag in _HF_REPO_FLAGS:
+                found.append(_canonical_model_refs(val, "huggingface"))
+        return found + _hub_urls(segment)
+    if head in _NET_FETCHERS:
+        return _hub_urls(segment)
+    if head == "git":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        return _hub_urls(segment) if sub in _GIT_FETCH else []
+    if head in _SHELLS:
+        code = next((args[k + 1] for k, a in enumerate(args[:-1]) if a == "-c"), None)
+        return _model_refs_in(code if code is not None else body, depth + 1)
+    if _INTERP_RE.match(head):
+        code = next((args[k + 1] for k, a in enumerate(args[:-1]) if a in _CODE_FLAGS), None)
+        return _code_refs(code if code is not None else body)
+    if head in _REMOTE_WRAPPERS:
+        j = 0
+        while j < len(args) and args[j].startswith("-"):
+            j += 1
+        remote = " ".join(args[j + 1:])
+        return _model_refs_in(remote or body, depth + 1) if (remote or body) else []
+    if head in _INERT_COMMANDS or head in _MENTION_COMMANDS:
+        return []                                                   # reads text; a heredoc is data
+    # Unknown command word: fail closed on its URLs, and parse any nested fetcher from there
+    # (docker exec c ollama pull …, kubectl exec p -- curl …).
+    # Every candidate position is tried: in `docker exec ollama ollama pull x` the first
+    # "ollama" is the container name.
+    found = _hub_urls(segment)
+    nested = False
+    for k in range(idx + 1, len(tokens)):
+        nb = os.path.basename(tokens[k]).lower()
+        if nb in _FETCHERS or nb in _NET_FETCHERS or nb in _SHELLS or nb == "git" or _INTERP_RE.match(nb):
+            nested = True
+            found += _segment_refs(shlex.join(tokens[k:]), body, depth + 1)
+    if body and not nested:
+        found += _model_refs_in(body, depth + 1)                    # a tool reading commands on stdin
+    return found
 
 
 def handle_model_fetch(command: str, context: str = "bash command", on_block=None) -> None:
@@ -494,7 +685,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None) 
     # A hash is never a destination: no command "reaches" one. Fail-closed reachability
     # blocked `cat > probe.py <<EOF` heredocs that merely carried a known hash as data.
     # Files are what hashes identify, and a model/skill file is checked by its source.
-    reaching = _reaching_values(command, {h["value"] for h in hits if not _is_hash(h)})
+    reaching = _reaching_values(_strip_data_heredocs(command), {h["value"] for h in hits if not _is_hash(h)})
     blocked = [h for h in hits if h["value"] in reaching and h["blockable"]]
     if blocked:
         _block(blocked, context, on_block(blocked) if on_block else "")
