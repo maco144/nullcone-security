@@ -50,5 +50,9 @@ def main() -> int:
     return 0
 
 
+def test_ws_urls():
+    assert check() == []
+
+
 if __name__ == "__main__":
     sys.exit(main())

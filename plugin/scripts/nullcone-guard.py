@@ -734,6 +734,96 @@ def handle_write_edit(tool_input: dict) -> None:
         print("\n".join(lines), file=sys.stderr)
 
 
+# ---------------------------------------------------------------------------
+# MCP tools (0.1.9)
+# ---------------------------------------------------------------------------
+#
+# WHY: until 0.1.9 the guard saw Bash, WebFetch and Write/Edit only. Any MCP tool that opens
+# a connection (a browser's navigate, a fetch server, a remote-exec tool) reached a known C2
+# with no check. That is the same move TunnelVX (MalwareTech, 2026-12) makes against EDR:
+# skip the shell the defender watches and reach the network another way.
+#
+# Reach vs mention, as for Bash: a value REACHES when it sits where the tool will contact it
+# (a url/endpoint/host-shaped key, a value that is nothing but a URL) or in a command/code
+# field (classified like a Bash command). Free text (queries, notes, document bodies) only
+# MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
+
+_MCP_DEST_KEY = re.compile(
+    r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
+    r"|target|server|destination|dest|remote|origin|site|website|webhook)$", re.I)
+_MCP_CODE_KEY = re.compile(r"^(?:command|cmd|commands|script|shell|code|function|expression)$", re.I)
+_MCP_WHOLE_URL = re.compile(r"^\s*(?:https?|wss?)://\S+\s*$", re.I)
+_MCP_MAX_CHARS = 200_000          # bound the work on huge payloads (document bodies, files)
+_MCP_MAX_MENTION_LOOKUPS = 25     # every lookup is a network round trip; reach values are never capped
+
+
+def _mcp_strings(obj, key: str = "", depth: int = 0):
+    """(nearest key, string) for every string in a tool input. Lists inherit their key."""
+    if depth > 8:
+        return
+    if isinstance(obj, str):
+        yield key, obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _mcp_strings(v, str(k), depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _mcp_strings(v, key, depth + 1)
+
+
+def _mcp_split(tool_input: dict):
+    """(values that reach, indicators in free text, command/code field values)."""
+    reach_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
+    text_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
+    code_fields: list[str] = []
+    used = 0
+    for key, text in _mcp_strings(tool_input):
+        if used >= _MCP_MAX_CHARS:
+            break
+        text = text[: _MCP_MAX_CHARS - used]
+        used += len(text)
+        if _MCP_CODE_KEY.match(key):
+            code_fields.append(text)
+            dest = text_ind          # looked up in full below; reach decided per command
+        elif _MCP_DEST_KEY.search(key) or _MCP_WHOLE_URL.match(text):
+            dest = reach_ind
+        else:
+            dest = text_ind
+        for kind, vals in _extract_indicators(text).items():
+            dest[kind] |= vals
+    reaching = {v for vals in reach_ind.values() for v in vals}
+    return reaching, text_ind, code_fields
+
+
+def handle_mcp(tool_name: str, tool_input: dict) -> None:
+    if not isinstance(tool_input, dict) or "nullcone" in tool_name.lower():
+        return
+    reaching, text_ind, code_fields = _mcp_split(tool_input)
+    # Code/command values: everything named in one is looked up, like a Bash command.
+    code_vals = set()
+    for code in code_fields:
+        for vals in _extract_indicators(code).values():
+            code_vals |= vals
+    mention_vals = sorted({v for vals in text_ind.values() for v in vals} - reaching - code_vals)
+    to_check = sorted(reaching | code_vals) + mention_vals[:_MCP_MAX_MENTION_LOOKUPS]
+    if not to_check:
+        return
+    hits = [h for h in (_lookup(v) for v in to_check) if h]
+    if not hits:
+        return
+
+    reached = set(reaching)
+    for code in code_fields:
+        reached |= _reaching_values(_strip_data_heredocs(code), {h["value"] for h in hits})
+    # A hash is never a destination (see handle_bash).
+    reached = {v for v in reached if not any(h["value"] == v and _is_hash(h) for h in hits)}
+    blocked = [h for h in hits if h["value"] in reached and h["blockable"]]
+    if blocked:
+        _block(blocked, f"MCP tool call ({tool_name})")
+    _warn_unverified([h for h in hits if h["value"] in reached and not h["blockable"]])
+    _warn_mentions([h for h in hits if h["value"] not in reached])
+
+
 def handle_prompt_submit(data: dict) -> None:
     prompt = data.get("prompt", "")
     if not prompt or len(prompt) < 15:
@@ -956,6 +1046,8 @@ def main():
                 handle_webfetch(tool_input)
             elif tool_name in ("Write", "Edit"):
                 handle_write_edit(tool_input)
+            elif tool_name.startswith("mcp__"):
+                handle_mcp(tool_name, tool_input)
         elif event == "PreSkillShellCommand":
             # A skill's / slash command's load-time shell lines (!`cmd`, ```! blocks) run
             # BEFORE the model sees the skill and never pass through PreToolUse. Until 0.1.3
