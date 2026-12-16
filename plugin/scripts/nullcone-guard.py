@@ -153,7 +153,8 @@ _RE_IPV4 = re.compile(
 _RE_DOMAIN = re.compile(
     r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,12}\b'
 )
-_RE_URL = re.compile(r'https?://[^\s\'"<>]+')
+# ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
+_RE_URL = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+')
 _RE_SHA256 = re.compile(r'\b[a-fA-F0-9]{64}\b')
 
 # Known safe — never look these up
