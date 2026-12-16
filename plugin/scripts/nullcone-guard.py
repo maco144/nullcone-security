@@ -448,7 +448,13 @@ _FETCH_API_RE = re.compile(
     r"Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b|WebClient|Download(?:File|String)|"
     r"hf_hub_download|snapshot_download|from_pretrained|huggingface_hub|"
     r"subprocess|os\.system|Popen|LWP::|Net::HTTP|open-uri|file_get_contents|"
-    r"socket\.|child_process|\bexec\s*\(", re.I)
+    r"socket\.|child_process|\bexec\s*\(|\beval\s*\(|__import__|importlib|ctypes|webbrowser|"
+    r"ftplib|smtplib|telnetlib|paramiko|pycurl|dns\.resolver|os\.exec|pty\.spawn|"
+    r"spawn\s*\(|\bsystem\s*\(|\bqx\s*[({/]|Net::|IO::Socket|\bopen\s*\(\s*['\"]\||"
+    # imports that bind the network under another name (from socket import create_connection)
+    r"\b(?:import|from)\s+(?:socket|requests|http|ssl|asyncio|twisted|websocket|websockets|dns)\b|"
+    r"\brequire\s*\(\s*['\"](?:node:)?(?:https?|http2|net|dgram|dns|tls|child_process)['\"]|"
+    r"\bDeno\.|\bBun\.", re.I)
 # Commands that carry text, never fetch: version control bookkeeping, issue trackers, our CLI.
 _MENTION_COMMANDS = frozenset({"gh", "glab", "nullcone", "tee", "touch", "mkdir", "cp", "mv",
                                "rm", "ln", "chmod", "chown", "true", "false", "test", "["})
@@ -544,26 +550,65 @@ def _code_refs(code: str) -> list[list[str]]:
     return found
 
 
+def _stdin_interp(toks: list[str], i: int) -> bool:
+    """Does an interpreter consume this segment's stdin? Either the command word is one
+    (python3 - <<EOF), or a nested command word is, with no shell after it
+    (ssh host docker exec -i c python3 - <<EOF)."""
+    last = None
+    for t in toks[i:]:
+        b = os.path.basename(t).lower()
+        if _INTERP_RE.match(b):
+            last = "interp"
+        elif b in _SHELLS:
+            last = "shell"
+    return last == "interp"
+
+
+def _interp_code_arg(toks: list[str], i: int) -> Optional[int]:
+    """Index of the code argument of `<interp> -c CODE` (or -e …), when the command word is
+    an interpreter. None otherwise."""
+    if i < 0 or not _INTERP_RE.match(os.path.basename(toks[i]).lower()):
+        return None
+    for k in range(i + 1, len(toks) - 1):
+        if toks[k] in _CODE_FLAGS:
+            return k + 1
+    return None
+
+
 def _strip_data_heredocs(command: str) -> str:
-    """The command with heredoc bodies fed to inert readers/writers (cat > f <<EOF) removed.
-    Other bodies are kept, appended as lines, so the general reach check still sees them."""
+    """The command with the parts that cannot reach anything removed, so the general reach
+    check only sees what might:
+      - heredoc bodies fed to inert readers/writers (cat > f <<EOF);
+      - interpreter code that never calls a fetch API (_FETCH_API_RE), whether it arrives as
+        a heredoc (python3 - <<EOF) or as -c/-e CODE. 0.1.7 drew this line for model refs
+        only; the general IOC path still failed closed on every python heredoc that wrote a
+        note naming an IOC (2026-12-16, TunnelVX ingest).
+    Everything else is kept — other bodies appended as lines — and still fails closed."""
     text, bodies = _split_heredocs(command)
-    if not bodies:
-        return command
     segs = _segments(text)
     if segs is None:
         return command
-    keep = []
+    out, keep, changed = [], [], bool(bodies)
     for seg in segs:
         ids = [int(m) for m in re.findall(r"__NCHEREDOC(\d+)__", seg)]
-        if not ids:
-            continue
-        toks = _qtokens(re.sub(r"__NCHEREDOC\d+__", "", seg))
+        bare = re.sub(r"__NCHEREDOC\d+__", "", seg)
+        toks = _qtokens(bare)
         i = _head_index(toks)
         head = os.path.basename(toks[i]).lower() if i >= 0 else ""
-        if head not in _INERT_COMMANDS and head not in _MENTION_COMMANDS:
-            keep += [bodies[k] for k in ids]
-    return "\n".join([re.sub(r"__NCHEREDOC\d+__", "", text)] + keep)
+        code_at = _interp_code_arg(toks, i)
+        if code_at is not None and not _FETCH_API_RE.search(toks[code_at]):
+            bare = shlex.join(toks[:code_at] + toks[code_at + 1:])  # inert code: drop it
+            changed = True
+        out.append(bare)
+        if not ids or head in _INERT_COMMANDS or head in _MENTION_COMMANDS:
+            continue
+        for k in ids:
+            if i >= 0 and _stdin_interp(toks, i) and not _FETCH_API_RE.search(bodies[k]):
+                continue                                            # inert interpreter code
+            keep.append(bodies[k])
+    if not changed:
+        return command
+    return "\n".join(out + keep)
 
 
 def _model_refs_in(command: str, _depth: int = 0) -> list[list[str]]:
@@ -752,6 +797,13 @@ _MCP_DEST_KEY = re.compile(
     r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
     r"|target|server|destination|dest|remote|origin|site|website|webhook)$", re.I)
 _MCP_CODE_KEY = re.compile(r"^(?:command|cmd|commands|script|shell|code|function|expression)$", re.I)
+# Fields holding shell, parsed as commands. The other code keys hold source in an unknown
+# language (python, js, a shell script…): it reaches if it calls a fetch API or names a
+# network command at all — unseen code fails toward blocking, prose-like code toward warning.
+_MCP_SHELL_KEY = re.compile(r"^(?:command|cmd|commands|shell)$", re.I)
+_NET_WORD_RE = re.compile(
+    r"\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|tftp|dig|nslookup|host|"
+    r"ping|traceroute|git|aria2c|axel|xh|httpie|openssl|powershell|pwsh|bash|sh|zsh)\b", re.I)
 _MCP_WHOLE_URL = re.compile(r"^\s*(?:https?|wss?)://\S+\s*$", re.I)
 _MCP_MAX_CHARS = 200_000          # bound the work on huge payloads (document bodies, files)
 _MCP_MAX_MENTION_LOOKUPS = 25     # every lookup is a network round trip; reach values are never capped
@@ -775,7 +827,7 @@ def _mcp_split(tool_input: dict):
     """(values that reach, indicators in free text, command/code field values)."""
     reach_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
     text_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
-    code_fields: list[str] = []
+    code_fields: list[tuple[bool, str]] = []
     used = 0
     for key, text in _mcp_strings(tool_input):
         if used >= _MCP_MAX_CHARS:
@@ -783,7 +835,7 @@ def _mcp_split(tool_input: dict):
         text = text[: _MCP_MAX_CHARS - used]
         used += len(text)
         if _MCP_CODE_KEY.match(key):
-            code_fields.append(text)
+            code_fields.append((bool(_MCP_SHELL_KEY.match(key)), text))
             dest = text_ind          # looked up in full below; reach decided per command
         elif _MCP_DEST_KEY.search(key) or _MCP_WHOLE_URL.match(text):
             dest = reach_ind
@@ -801,7 +853,7 @@ def handle_mcp(tool_name: str, tool_input: dict) -> None:
     reaching, text_ind, code_fields = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
     code_vals = set()
-    for code in code_fields:
+    for _, code in code_fields:
         for vals in _extract_indicators(code).values():
             code_vals |= vals
     mention_vals = sorted({v for vals in text_ind.values() for v in vals} - reaching - code_vals)
@@ -813,8 +865,12 @@ def handle_mcp(tool_name: str, tool_input: dict) -> None:
         return
 
     reached = set(reaching)
-    for code in code_fields:
-        reached |= _reaching_values(_strip_data_heredocs(code), {h["value"] for h in hits})
+    for is_shell, code in code_fields:
+        vals = {h["value"] for h in hits}
+        if is_shell:
+            reached |= _reaching_values(_strip_data_heredocs(code), vals)
+        elif _FETCH_API_RE.search(code) or _NET_WORD_RE.search(code):
+            reached |= _present(vals, code)
     # A hash is never a destination (see handle_bash).
     reached = {v for v in reached if not any(h["value"] == v and _is_hash(h) for h in hits)}
     blocked = [h for h in hits if h["value"] in reached and h["blockable"]]
