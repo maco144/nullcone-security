@@ -631,7 +631,7 @@ class ArtifactResult:
     error: str | None = None
 
     def raise_to(self, verdict: str, reason: str, pin: bool = False, cls: str | None = None,
-                 limit: bool = False, floor: bool = False) -> None:
+                 limit: bool = False, floor: bool = False, unjudged: bool = False) -> None:
         """Raise the verdict (never lowers it) and record why. Past _MAX_LISTED reasons the text is
         counted in "+N more" unless it raises the verdict or is `pin`ned (cap/deadline status).
         cls: the finding's class where it is raised ("exec": a dangerous / file- or exec-capable global, dunder,
@@ -639,7 +639,10 @@ class ArtifactResult:
         findings are kept in `hits` (not serialised) so the plain-pickle reading can keep exactly those.
         limit: the finding is "not verified because a cap was reached" (never the deadline); kept in `limits`.
         Every UNCHECKED finding is kept in `unchecked` (not serialised; armor's block mode refuses on it) unless
-        `floor`: the deadline floor, or a re-raise whose source list is copied separately (_absorb)."""
+        `floor`: the deadline floor, or a re-raise whose source list is copied separately (_absorb).
+        unjudged: the finding means part of the artifact was never judged although the loader may still read it (a
+        container zipfile rejects, a stream that does not decompress); kept in `unjudged` (not serialised; armor's
+        block mode refuses on it). The verdict is whatever `verdict` says: the flag never changes it."""
         if cls is not None and getattr(self, "armed", True):
             self.__dict__.setdefault("hits", []).append((verdict, cls, reason))
         if verdict == MALICIOUS:   # every MALICIOUS finding, classed or not (uncapped; not serialised): armor reads it
@@ -648,6 +651,8 @@ class ArtifactResult:
             self.__dict__.setdefault("limits", []).append(reason)   # fails closed on these in block mode
         if verdict == UNCHECKED and not floor:   # something was not judged, for a reason other than the deadline
             self.__dict__.setdefault("unchecked", []).append(reason)
+        if unjudged:
+            self.__dict__.setdefault("unjudged", []).append(reason)
         rising = _RANK[verdict] > _RANK[self.verdict]
         if rising:
             self.verdict = verdict
@@ -746,11 +751,12 @@ _RECON_GAP = frozenset({"MEMOIZE", "PUT", "BINPUT", "LONG_BINPUT", "FRAME", "GET
 class _Recon(_Loader):
     """Stack item: the result of a sanctioned getattr in _GETATTR_RECONSTRUCTORS. A _Loader so every unmodelled
     consumer (_pop, _check_items) is MALICIOUS; pending until an immediate REDUCE consumes it (_recon_call)."""
-    __slots__ = ("used",)
+    __slots__ = ("used", "target")
 
-    def __init__(self, full: str):
+    def __init__(self, full: str, target: str = ""):
         super().__init__(full)
         self.used = False
+        self.target = target
 
 
 class _Budget:
@@ -774,16 +780,26 @@ class _Tup:
 
 
 class _Dict:
-    """A dict literal built on the stack; only the first _DICT_KEEP entries are kept."""
-    __slots__ = ("d", "overflow")
+    """A dict literal built on the stack; only the first _DICT_KEEP entries are kept. Keys _state_key flags are
+    kept apart, uncapped by _DICT_KEEP (`special`), and a key the walk cannot read sets `unknown`."""
+    __slots__ = ("d", "overflow", "special", "unknown")
 
     def __init__(self):
         self.d: dict = {}
         self.overflow = False   # a new key was dropped: the literal is incomplete
+        self.special: dict = {}
+        self.unknown = False
 
     def put(self, k, v) -> None:
         if not isinstance(k, str):
+            if not isinstance(k, (int, float, bytes, _Tup)) and k is not None:
+                self.unknown = True   # a computed key: it may be any string
             return
+        if _state_key(k):
+            if len(self.special) < _DICT_KEEP or k in self.special:
+                self.special[k] = v
+            else:
+                self.unknown = True
         if k in self.d or len(self.d) < _DICT_KEEP:
             self.d[k] = v   # overwrites of kept keys always apply
         else:
@@ -795,6 +811,56 @@ _WRAPCLS = object()   # stack item for joblib.numpy_pickle.NumpyArrayWrapper
 _DTYPE = object()     # stack item for numpy.dtype
 _SENTINELS = {"_codecs.encode": _CODEC, "numpy.dtype": _DTYPE,
               "joblib.numpy_pickle.NumpyArrayWrapper": _WRAPCLS}
+_SENTINEL_NAMES = {id(v): k for k, v in _SENTINELS.items()}
+
+
+def _named(x) -> str | None:
+    """The global a stack item is (a resolved GLOBAL / STACK_GLOBAL / INST / EXT, possibly through the memo), else None."""
+    if isinstance(x, (_Glob, _Loader)):
+        return x.full
+    return _SENTINEL_NAMES.get(id(x))
+
+
+def _argname(x) -> str:
+    """A call argument as the allowlist records it: the global's name, "None" for a literal None, "#<n>" for a
+    literal int, "<str>" / "<bytes>" for a literal str / bytes, "" for anything else (a built object, a value the
+    walk cannot know)."""
+    n = _named(x)
+    if n is not None:
+        return n
+    if x is None:
+        return "None"
+    if type(x) is int:
+        return f"#{x}"
+    if type(x) is str:
+        return "<str>"
+    if type(x) is bytes or type(x) is _ByteArr:
+        return "<bytes>"
+    return ""
+
+
+# BUILD state keys the allowlist judges: setattr of a dunder (slot state: __class__, __dict__), a key the unpickler
+# looks up on the object afterwards (__setstate__ for a second BUILD, extend / append / add for APPENDS / ADDITEMS:
+# an instance attribute shadows the method), and defaultdict's default_factory (called on a missing key).
+_STATE_NAMES = frozenset({"extend", "append", "add", "default_factory"})
+
+
+def _state_key(k: str) -> bool:
+    return k in _STATE_NAMES or (k.startswith("__") and k.endswith("__"))
+
+
+class _Obj:
+    """Stack item: what NEWOBJ / a REDUCE of a named global built (cls: that global, or the class copyreg's
+    reconstructor was given). Provenance only, for the allowlist's BUILD rule; otherwise an unknown like _X."""
+    __slots__ = ("cls",)
+
+    def __init__(self, cls: str):
+        self.cls = cls
+
+
+class _ByteArr(bytes):
+    """What BYTEARRAY8 pushed: the walk reads it as bytes; a distinct object, so a later SETITEM into it is seen."""
+    __slots__ = ()
 
 
 class _Wrap:
@@ -915,6 +981,7 @@ def _effects() -> dict:
 
 
 _EFFECTS = _effects()
+_MUTATORS = frozenset({"APPEND", "APPENDS", "ADDITEMS"})
 
 
 _BAD = object()   # a text argument whose framing is fine but whose value the scanner cannot read
@@ -1062,8 +1129,28 @@ class _Walker:
         self.b = budget
         self.extra = extra_allow
         self.stack: list = []
-        self.memo: dict = {}
+        self.memo: list | dict = []
         self.seen: set[str] = set()
+        # Every global and how it is used, for a runtime caller's allowlist (armor block mode): ("ref", name, module)
+        # each resolved global with the module the loader imports for it (the rest is the attribute walk);
+        # ("call", name, arg0, arg1) REDUCE / INST / OBJ of it (argN as _argname records it, "-" when there is no
+        # such argument; both None when the arguments are not static); ("new", name, arg0, arg1) NEWOBJ /
+        # NEWOBJ_EX; ("attr", G, "name") getattr(G, 'name'); ("recon", name) a sanctioned getattr reconstructor
+        # (_GETATTR_RECONSTRUCTORS) called in its one accepted shape; ("opaque", op) a call whose callable is not a
+        # named global; ("mut", name, op) BUILD / SETITEM(S) / APPEND(S) / ADDITEMS applied to a global itself;
+        # ("state", where, key, value) a BUILD state key the unpickler or a later call acts on (see _STATE_KEYS;
+        # where "dict" / "slot", key "?" for a key the walk cannot read, ("state", "opaque", "", "", cls) a BUILD
+        # whose state is not a dict / (dict, slots) literal; the last item: the class the target was built from,
+        # "" when unknown); ("rebuild", cls) a second BUILD on an object a BUILD already filled (honest picklers
+        # write one BUILD per object; a second rewrites it in place, e.g. an index array a sparse container already
+        # holds); ("tbuild", cls) a BUILD on what a torch._utils._rebuild_* call returned (Tensor.__setstate__:
+        # set_ / .data, never written by torch); ("xmemo",) a memo GET of a key never PUT in this stream (every PUT
+        # read exactly: only an Unpickler reused across loads has it); ("smut", cls) SETITEM(S) into a bytearray or
+        # into a numpy reconstructor / torch rebuild result (_buffer_mut). Uncapped, not serialised, never read for a
+        # verdict.
+        self.uses: dict = result.__dict__.setdefault("uses", {})   # insertion-ordered: the first use comes first
+        self.built: dict = {}   # id -> object of every walk object a BUILD filled (kept alive: ids stay unique)
+        self.noref = False   # a GLOBAL / INST whose text argument the scanner could not read (no loader resolves it)
         self.bad_flagged = False
         self.pending: set = set()   # _GetAttr references not yet consumed by a sanctioned call
         self.recon_live = None   # the _Recon awaiting its immediate REDUCE: only _RECON_GAP opcodes may run first
@@ -1078,6 +1165,8 @@ class _Walker:
         module = module.split("\x00", 1)[0]
         name = name.split("\x00", 1)[0]
         full = f"{module}.{name}"
+        if not self.noref:
+            self.uses.setdefault(("ref", full, module))
         if full in _GETATTR_REFS:
             g = _GetAttr("builtins.getattr")
             self.pending.add(g)
@@ -1118,6 +1207,65 @@ class _Walker:
             r.raise_to(verdict, reason, cls="exec" if verdict == MALICIOUS else None)
         return loader
 
+    def _made(self, func, items, out):
+        """Provenance for BUILD: what a NEWOBJ / REDUCE of a named global built (the class for copyreg's
+        reconstructors). Only replaces the walk's own unknown (_X) outside the plain reading."""
+        if out is not _X or self.plain:
+            return out
+        name = _named(func)
+        if name in ("copyreg._reconstructor", "copyreg.__newobj__", "copyreg.__newobj_ex__"):
+            name = _named(items[0]) if items else None
+        return _Obj(name) if name else out
+
+    def _buffer_mut(self, d) -> None:
+        """SETITEM / SETITEMS into a bytearray, an array.array or what a numpy reconstructor / _frombuffer / torch
+        rebuild built: an in-place rewrite of a buffer something may already have validated (pyarrow offsets, sparse
+        indices). Honest picklers write a buffer's content once."""
+        if type(d) is _ByteArr:
+            self.uses.setdefault(("smut", "builtins.bytearray"))
+        elif isinstance(d, _Obj) and d.cls and (
+                d.cls in ("builtins.bytearray", "__builtin__.bytearray", "array.array", "array._array_reconstructor")
+                or d.cls.startswith("torch._utils._rebuild_")
+                or (d.cls.startswith("numpy.") and d.cls.endswith(("._reconstruct", "._frombuffer")))):
+            self.uses.setdefault(("smut", d.cls))
+
+    def _state_use(self, state, target=None) -> None:
+        """Record the BUILD state keys the allowlist judges (see self.uses)."""
+        cls = target.cls if isinstance(target, _Obj) else ""
+        lit = (int, float, str, bytes, bool, _Tup)
+        if isinstance(state, _Dict):
+            parts = (("dict", state),)
+        elif isinstance(state, _Tup) and len(state.items) == 2:   # (dict state, slot state) when no __setstate__
+            parts = (("dict", state.items[0]), ("slot", state.items[1]))
+        elif isinstance(state, lit) or state is None:
+            return   # a __setstate__ argument (ndarray's tuple, a scalar): never setattr'd key by key
+        else:
+            parts = (("dict", state),)
+        for where, d in parts:
+            if d is None or isinstance(d, lit):
+                continue
+            if not isinstance(d, _Dict):
+                self.uses.setdefault(("state", "opaque", "", "", cls))
+                continue
+            if d.unknown:
+                self.uses.setdefault(("state", where, "?", "", cls))
+            for k, v in d.special.items():
+                self.uses.setdefault(("state", where, k, _argname(v), cls))
+
+    def _use(self, kind: str, op: str, func, items) -> None:
+        """Record a call route for the allowlist (see self.uses)."""
+        name = _named(func)
+        if name is None:
+            self.uses.setdefault(("opaque", op))
+            return
+        if isinstance(func, _GetAttr):
+            return   # its ("attr", ...) record is made where the call is modelled
+        if items is None:
+            a0 = a1 = None
+        else:
+            a0, a1 = (_argname(items[i]) if len(items) > i else "-" for i in (0, 1))
+        self.uses.setdefault((kind, name, a0, a1))
+
     def _call(self, func, items):
         out = self._call0(func, items)
         if self.plain and out is _X and func is not _X and not _never_str(func) and not isinstance(func, str):
@@ -1153,7 +1301,7 @@ class _Walker:
             if (items is not None and len(items) == 2 and isinstance(items[0], _Glob) and type(items[1]) is str
                     and (items[0].full, items[1]) in _GETATTR_RECONSTRUCTORS):
                 self.pending.discard(func)
-                rec = _Recon(f"getattr({items[0].full}, {items[1]!r})")
+                rec = _Recon(f"getattr({items[0].full}, {items[1]!r})", f"{items[0].full}.{items[1]}")
                 self.pending.add(rec)   # MALICIOUS at stream end unless _recon_call consumes it
                 if self.recon_live is not None:
                     self.r.raise_to(MALICIOUS, f"{self.recon_live.full} not called before another", cls="exec")
@@ -1181,6 +1329,7 @@ class _Walker:
                   and not _is_dangerous(items[0].full, items[1]))
             if ok:
                 self.pending.discard(func)
+                self.uses.setdefault(("attr", items[0].full, items[1]))
                 if items[1] in _EXEC_ATTRS:
                     self.r.raise_to(MALICIOUS, f"getattr({items[0].full}, {items[1]!r}): file/exec-capable attribute", cls="exec")
                 else:   # never CLEAN: an allowlisted class's methods (from_file, fromkeys, mro) are not judged here
@@ -1237,6 +1386,8 @@ class _Walker:
         elif (it is None or len(it) != 2 or type(it[0]) is not str or type(it[1]) is not int
               or len(it[0]) > _TZ_KEY_MAX or not _TZ_KEY.fullmatch(it[0])):
             self.r.raise_to(MALICIOUS, f"{func.full} called other than with (literal tz key, int)", cls="exec")
+        else:
+            self.uses.setdefault(("recon", func.target))
         func.used = True
         return _R if self.plain else _X
 
@@ -1303,10 +1454,15 @@ class _Walker:
 
     def _stream_run(self, stream: io.BytesIO) -> bool:
         self.stack.clear()
-        self.memo.clear()
+        # The memo is a list while its keys are exactly 0..n-1 (every MEMOIZE stream, and PUT streams written in
+        # order): 8 bytes an entry, like the loader's own memo array. The first out-of-order key turns it into a
+        # dict, bounded at _MAX_MEMO entries. The list is bounded by the stream: past half the bytes walked there
+        # are more entries than any loadable stream can make (each needs a push before it).
+        self.memo = memo = []
         self.memo_unsure = False   # a PUT whose index was not read exactly: a "missing" key may be there
         self.recon_live = None
-        stack, memo = self.stack, self.memo
+        stack, uses = self.stack, self.uses
+        list_cap = max(_MAX_MEMO, len(self.data) // 2)
         for opcode, arg, _pos in _genops(stream):
             if self.b.ops >= self.b.max_ops:
                 self.cap_pos = _pos   # this opcode was read but not judged
@@ -1326,22 +1482,46 @@ class _Walker:
             if name in _STR_PUSH:
                 stack.append(arg if isinstance(arg, str) else _X)
             elif name == "MEMOIZE":
-                if len(memo) >= _MAX_MEMO:
-                    raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
-                memo[len(memo)] = stack[-1] if stack else _X
+                if type(memo) is list:
+                    if len(memo) >= list_cap:
+                        raise _CapHit(f"pickle memo exceeds {list_cap} entries")
+                    memo.append(stack[-1] if stack else _X)
+                else:
+                    if len(memo) >= _MAX_MEMO:
+                        raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
+                    memo[len(memo)] = stack[-1] if stack else _X
             elif name in _PUT:
                 if bad or type(arg) is not int:
                     self.memo_unsure = True
                     if stack and isinstance(stack[-1], _Recon):   # stored where a later GET cannot be matched
                         self.r.raise_to(MALICIOUS, f"{stack[-1].full} stored under an unreadable memo index",
                                         cls="exec")
+                if type(memo) is list:
+                    if isinstance(arg, int) and 0 <= arg <= len(memo):   # bool: "01" reads as True, the loader's 1
+                        if arg == len(memo):
+                            if len(memo) >= list_cap:
+                                raise _CapHit(f"pickle memo exceeds {list_cap} entries")
+                            memo.append(stack[-1] if stack else _X)
+                        else:
+                            memo[arg] = stack[-1] if stack else _X
+                        continue
+                    if len(memo) >= _MAX_MEMO:
+                        raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
+                    self.memo = memo = dict(enumerate(memo))
                 if len(memo) >= _MAX_MEMO and arg not in memo:
                     raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
                 memo[arg] = stack[-1] if stack else _X
             elif name in _GET:
                 # plain: a key genuinely absent (index read exactly, every PUT exact) fails the loader
                 gone = self.plain and not bad and type(arg) is int and not self.memo_unsure
-                got = memo.get(arg, _N if gone else _X)
+                if type(memo) is list:
+                    got = (memo[arg] if isinstance(arg, int) and 0 <= arg < len(memo) else (_N if gone else _X))
+                else:
+                    got = memo.get(arg, _N if gone else _X)
+                if (got is _X or got is _N) and not bad and type(arg) is int and not self.memo_unsure and (
+                        not isinstance(memo, list) or not 0 <= arg < len(memo)) and (
+                        isinstance(memo, list) or arg not in memo):
+                    uses.setdefault(("xmemo",))   # a key never PUT in this stream: only a reused Unpickler has it
                 if isinstance(got, _Recon):   # a reconstructor reached a second time: not the pickler's shape
                     self.r.raise_to(MALICIOUS, f"{got.full} reached via memo GET", cls="exec")
                     got = _X
@@ -1369,6 +1549,9 @@ class _Walker:
                 stack.append(d)
             elif name == "SETITEM":
                 v, k, d = self._pop(), self._pop(), self._pop_raw()
+                if _named(d) is not None:
+                    uses.setdefault(("mut", _named(d), name))
+                self._buffer_mut(d)
                 if isinstance(d, _Dict):
                     d.put(k, v)
                 stack.append(d if isinstance(d, _Dict) else _X)
@@ -1376,12 +1559,26 @@ class _Walker:
                 items = self._slice()
                 self._check_items(items)
                 d = self._pop_raw()
+                if _named(d) is not None:
+                    uses.setdefault(("mut", _named(d), name))
+                self._buffer_mut(d)
                 if isinstance(d, _Dict):
                     for i in range(0, len(items) - 1, 2):
                         d.put(items[i], items[i + 1])
                 stack.append(d if isinstance(d, _Dict) else _X)
             elif name == "BUILD":
                 state, obj = self._pop(), self._pop()
+                if isinstance(obj, _Glob):
+                    uses.setdefault(("mut", obj.full, name))
+                if isinstance(obj, (_Obj, _Inst, _Wrap, _DType)):
+                    ocls = getattr(obj, "cls", "") or ""
+                    if id(obj) in self.built:
+                        uses.setdefault(("rebuild", ocls))
+                    else:
+                        self.built[id(obj)] = obj
+                    if ocls.startswith("torch._utils._rebuild_"):
+                        uses.setdefault(("tbuild", ocls))
+                self._state_use(state, obj)
                 if isinstance(obj, _DType):
                     obj.apply_state(state)
                 elif isinstance(obj, _Wrap):
@@ -1389,7 +1586,7 @@ class _Walker:
                         self.r.armed = True   # array bytes start here: from now on only classed findings count
                     elif not self._after_wrapper(stream, state):
                         return False
-                stack.append(obj if isinstance(obj, (_DType, _Wrap, _Inst)) or self.plain else _X)   # plain: BUILD returns obj
+                stack.append(obj if isinstance(obj, (_DType, _Wrap, _Inst, _Obj)) or self.plain else _X)   # plain: BUILD returns obj
             elif name == "DUP":
                 top = stack[-1] if stack else _X
                 if isinstance(top, _Recon):
@@ -1398,26 +1595,35 @@ class _Walker:
                 stack.append(top)
             elif name == "GLOBAL":
                 module, _, nm = str(arg).partition(" ")
+                self.noref = bad
                 stack.append(self._global(module, nm))
+                self.noref = False
             elif name == "INST":
                 module, _, nm = str(arg).partition(" ")
+                self.noref = bad
                 func = self._global(module, nm)
+                self.noref = False
                 items = self._slice()
                 self._check_items(items)
+                self._use("call", name, func, items)
                 stack.append(self._call(func, items))
             elif name == "OBJ":
                 items = self._slice()
                 self._check_items(items[1:])
+                self._use("call", name, items[0] if items else _X, items[1:])
                 stack.append(self._call(items[0], items[1:]) if items else _X)
             elif name == "NEWOBJ":
                 args, cls = self._pop_raw(), self._pop_raw()
                 self._check_items([args])
-                stack.append(self._call(cls, args.items if isinstance(args, _Tup) else None))
+                self._use("new", name, cls, args.items if isinstance(args, _Tup) else None)
+                stack.append(self._made(cls, None, self._call(cls, args.items if isinstance(args, _Tup) else None)))
             elif name == "NEWOBJ_EX":
-                self._pop()   # kwargs
+                kw = self._pop()   # kwargs
                 args, cls = self._pop_raw(), self._pop_raw()
                 self._check_items([args])
-                stack.append(self._call(cls, args.items if isinstance(args, _Tup) else None))
+                self._use("new", name, cls, args.items if isinstance(args, _Tup) and isinstance(kw, _Dict)
+                          and not kw.d and not kw.overflow else None)
+                stack.append(self._made(cls, None, self._call(cls, args.items if isinstance(args, _Tup) else None)))
             elif name == "STACK_GLOBAL":
                 nm, module = self._pop(), self._pop()
                 if isinstance(module, str) and isinstance(nm, str):
@@ -1441,7 +1647,9 @@ class _Walker:
                 else:
                     self.r.raise_to(UNCHECKED, f"extension code {arg} is not resolvable here")
                 stack.append(_R if self.plain else _X)
-            elif name in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"):
+            elif name == "BYTEARRAY8":
+                stack.append(_ByteArr(arg))
+            elif name in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8"):
                 stack.append(bytes(arg))
             elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
                 n = int(name[-1])
@@ -1468,11 +1676,15 @@ class _Walker:
                         self.r.raise_to(MALICIOUS, f"{self.recon_live.full} not called at once (another REDUCE "
                                                    f"in between)", cls="exec")
                         self.recon_live = None
-                    stack.append(self._call(func, args.items if isinstance(args, _Tup) else None))
+                    self._use("call", name, func, args.items if isinstance(args, _Tup) else None)
+                    stack.append(self._made(func, args.items if isinstance(args, _Tup) else None,
+                                            self._call(func, args.items if isinstance(args, _Tup) else None)))
             else:
                 to_mark, n_pop, n_push = _EFFECTS[name]
                 if to_mark:
                     self._check_items(self._slice())
+                if name in _MUTATORS and len(stack) >= n_pop and _named(stack[-n_pop]) is not None:
+                    uses.setdefault(("mut", _named(stack[-n_pop]), name))   # list.append / extend / set.add on a global itself
                 for _ in range(n_pop):
                     self._pop()
                 stack.extend([_N if self.plain and name not in _MAYBE_STR_PUSH else _X] * n_push)
@@ -1585,24 +1797,35 @@ def _plain_walk(data: bytes, start: int, res: ArtifactResult, budget: _Budget, e
         hit = e
     except _CapHit as e:
         res.raise_to(UNCHECKED, f"pickle.load reading: {e}", limit=True)
+        res.__dict__.setdefault("plain", []).append(f"pickle.load reading: {e}")
     except (ValueError, EOFError, MemoryError, RecursionError, _Unresolved):
         if partial and f.tell() >= len(data):
             return True
     except Exception as e:   # noqa: BLE001 — a scanner bug: keep what was found, never CLEAN
         res.raise_to(UNCHECKED, f"scanner error in the pickle.load reading ({type(e).__name__})")
+        res.__dict__.setdefault("plain", []).append(f"scanner error in the pickle.load reading ({type(e).__name__})")
     finally:
         budget.nested_bytes = max(budget.nested_bytes, pb.nested_bytes)
+    # What only this reading found is also listed under `plain` (and what it resolved under `plain_uses`): a runtime
+    # caller whose loader is joblib's own (which skips the array bytes) may set exactly these aside. Not serialised.
+    plain = res.__dict__.setdefault("plain", [])
+    res.__dict__.setdefault("plain_uses", {}).update(scratch.__dict__.get("uses", {}))
+    for r in scratch.__dict__.get("plain", ()):   # a nested scan inside this reading
+        plain.append(r)
     for verdict, cls, reason in getattr(scratch, "hits", ()):
         if cls == "exec":
-            res.raise_to(MALICIOUS, f"pickle.load reading (joblib array bytes as opcodes): {reason}", cls="exec")
+            plain.append(f"pickle.load reading (joblib array bytes as opcodes): {reason}")
+            res.raise_to(MALICIOUS, plain[-1], cls="exec")
         elif cls == "unresolved":
-            res.raise_to(SUSPICIOUS, "pickle.load reading (joblib array bytes as opcodes): "
-                                     "STACK_GLOBAL operands cannot be resolved statically")
+            plain.append("pickle.load reading (joblib array bytes as opcodes): "
+                         "STACK_GLOBAL operands cannot be resolved statically")
+            res.raise_to(SUSPICIOUS, plain[-1])
     for r in scratch.__dict__.get("limits", ()):   # a cap inside this reading left its bytes unjudged too
-        res.raise_to(UNCHECKED, f"pickle.load reading: {r}", limit=True)
+        plain.append(f"pickle.load reading: {r}")
+        res.raise_to(UNCHECKED, plain[-1], limit=True)
     if capped and getattr(scratch, "armed", False):
-        res.raise_to(SUSPICIOUS, f"opcode cap {pb.max_ops} reached in the pickle.load reading of joblib array bytes",
-                     pin=True, limit=True)
+        plain.append(f"opcode cap {pb.max_ops} reached in the pickle.load reading of joblib array bytes")
+        res.raise_to(SUSPICIOUS, plain[-1], pin=True, limit=True)
     if hit:
         raise hit
     return False
@@ -1677,10 +1900,13 @@ def _scan(data: bytes, name: str, budget: _Budget, extra_allow: frozenset, depth
 # --- containers -------------------------------------------------------------------------
 
 def _carry(res: ArtifactResult, inner: ArtifactResult, label: str) -> None:
-    """Copy the structured lists armor reads (limits, unchecked) from an inner result."""
-    for key in ("limits", "unchecked"):
+    """Copy the structured lists armor reads (limits, unchecked, unjudged, uses) from an inner result."""
+    for key in ("limits", "unchecked", "unjudged", "plain"):
         for r in inner.__dict__.get(key, ()):
             res.__dict__.setdefault(key, []).append(f"{label}: {r}")
+    for key in ("uses", "plain_uses"):
+        if inner.__dict__.get(key):
+            res.__dict__.setdefault(key, {}).update(inner.__dict__[key])
 
 
 def _absorb(res: ArtifactResult, inner: ArtifactResult, label: str) -> None:
@@ -1893,7 +2119,7 @@ def _scan_zip_members(data, is_bytes, res, budget, extra, depth, max_total) -> N
     except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError, RuntimeError) as e:
         res.error = f"{type(e).__name__}: {e}"
         res.kind = "zip"
-        res.raise_to(SUSPICIOUS, f"zip container does not parse ({res.error})")
+        res.raise_to(SUSPICIOUS, f"zip container does not parse ({res.error})", unjudged=True)
         return
     extracted = 0
     with zf:
@@ -1940,7 +2166,8 @@ def _scan_zip_members(data, is_bytes, res, budget, extra, depth, max_total) -> N
                 budget.nested_bytes += got
             over = got > mlimit
             if problem:
-                res.raise_to(SUSPICIOUS if got and not over else UNCHECKED, f"{info.filename}: {problem}", limit=over)
+                res.raise_to(SUSPICIOUS if got and not over else UNCHECKED, f"{info.filename}: {problem}", limit=over,
+                             unjudged=not over)
             if not got or over:
                 continue
             member = b"".join(pieces)
@@ -2215,7 +2442,7 @@ def _h_compressed(c: _Ctx) -> ArtifactResult:
         return res
     except (OSError, EOFError, zlib.error, lzma.LZMAError, ValueError) as e:
         res.error = f"{type(e).__name__}: {e}"
-        res.raise_to(SUSPICIOUS, f"{ck} stream does not decompress ({res.error})")
+        res.raise_to(SUSPICIOUS, f"{ck} stream does not decompress ({res.error})", unjudged=True)
         return res
     try:
         if _sniff(probe[:16], inner_ext, probe, partial=more) is None:
@@ -2228,7 +2455,7 @@ def _h_compressed(c: _Ctx) -> ArtifactResult:
         return res
     except (OSError, EOFError, zlib.error, lzma.LZMAError, ValueError) as e:
         res.error = f"{type(e).__name__}: {e}"
-        res.raise_to(SUSPICIOUS, f"{ck} stream does not decompress ({res.error})")
+        res.raise_to(SUSPICIOUS, f"{ck} stream does not decompress ({res.error})", unjudged=True)
         return res
     if more:
         res.raise_to(UNCHECKED, f"decompressed output exceeds {c.budget.max_decompressed} bytes", limit=True)
