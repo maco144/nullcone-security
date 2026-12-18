@@ -190,7 +190,7 @@ class _Scope:
     def floor(self, res) -> None:
         if self.hit():
             for r in (res if isinstance(res, list) else [res]):
-                r.raise_to(UNCHECKED, f"scan deadline reached ({self.d.where})", pin=True)
+                r.raise_to(UNCHECKED, f"scan deadline reached ({self.d.where})", pin=True, floor=True)
 
     def __exit__(self, *exc):
         if self.tok is not None:
@@ -574,7 +574,8 @@ _MAX_NESTED_BYTES = 64 * 1024 * 1024   # total nested pickle bytes scanned per t
 MAX_FILE_BYTES = 256 * 1024 * 1024         # larger files are UNCHECKED, never partially read
 MAX_ZIP_MEMBER_BYTES = 128 * 1024 * 1024   # per scanned zip member (declared and actual)
 MAX_DECOMPRESSED_BYTES = MAX_FILE_BYTES    # output cap for any stdlib decompressor
-_MAX_NPY_HEADER = 10_000                   # numpy's own max_header_size
+_MAX_NPY_HEADER = 10_000                   # numpy's own max_header_size (allow_pickle=False)
+_NPY_HEADER_HARD = 16 * 1024 * 1024        # np.load(allow_pickle=True) accepts any size; past this: UNCHECKED (limit)
 _MAX_COMPRESSION_LAYERS = 2
 _TORCH_MAGIC = 0x1950A86A20F9469CFC6C      # first pickle of a legacy (pre-1.6) torch file
 _TORCH_LEGACY_STREAMS = 5                  # magic, protocol, sys_info, object, storage keys
@@ -630,19 +631,23 @@ class ArtifactResult:
     error: str | None = None
 
     def raise_to(self, verdict: str, reason: str, pin: bool = False, cls: str | None = None,
-                 limit: bool = False) -> None:
+                 limit: bool = False, floor: bool = False) -> None:
         """Raise the verdict (never lowers it) and record why. Past _MAX_LISTED reasons the text is
         counted in "+N more" unless it raises the verdict or is `pin`ned (cap/deadline status).
         cls: the finding's class where it is raised ("exec": a dangerous / file- or exec-capable global, dunder,
         getattr resolution or nested loader; "unresolved": a STACK_GLOBAL whose operands are not static). Classed
         findings are kept in `hits` (not serialised) so the plain-pickle reading can keep exactly those.
-        limit: the finding is "not verified because a cap was reached" (never the deadline); kept in `limits`."""
+        limit: the finding is "not verified because a cap was reached" (never the deadline); kept in `limits`.
+        Every UNCHECKED finding is kept in `unchecked` (not serialised; armor's block mode refuses on it) unless
+        `floor`: the deadline floor, or a re-raise whose source list is copied separately (_absorb)."""
         if cls is not None and getattr(self, "armed", True):
             self.__dict__.setdefault("hits", []).append((verdict, cls, reason))
         if verdict == MALICIOUS:   # every MALICIOUS finding, classed or not (uncapped; not serialised): armor reads it
             self.__dict__.setdefault("malicious", []).append(reason)
         if limit:   # a size / decompression / member / opcode cap stopped the scan (uncapped; not serialised): armor
             self.__dict__.setdefault("limits", []).append(reason)   # fails closed on these in block mode
+        if verdict == UNCHECKED and not floor:   # something was not judged, for a reason other than the deadline
+            self.__dict__.setdefault("unchecked", []).append(reason)
         rising = _RANK[verdict] > _RANK[self.verdict]
         if rising:
             self.verdict = verdict
@@ -781,12 +786,19 @@ class _Unresolved(Exception):
     """The walk cannot continue statically (joblib array layout): UNCHECKED, not a parse error."""
 
 
+class _CapHit(_Unresolved):
+    """A memory cap stopped the walk (memo entries): UNCHECKED and a `limits` finding."""
+
+
+_MAX_MEMO = 16_000_000   # memo entries per stream (~85 B each in the walker); past it the walk stops (limit)
+
+
 _DTYPE_RE = re.compile(r"[<>=|]?([biufcSUVMm])(\d+)(?:\[[^\]]*\])?")
 
 
 class _DType:
     """numpy.dtype(spec, align, copy) plus its BUILD state, enough to size an array."""
-    __slots__ = ("spec", "bad", "elsize", "flags")
+    __slots__ = ("spec", "bad", "elsize", "flags", "field_obj")
 
     def __init__(self, items):
         spec = items[0] if items else None
@@ -794,20 +806,57 @@ class _DType:
         self.bad = self.spec is None
         self.elsize = None
         self.flags = None
+        self.field_obj = False
 
     def apply_state(self, state) -> None:
         it = state.items if isinstance(state, _Tup) else None
         # (version, byteorder, subarray, names, fields, elsize, alignment, flags)
-        if not it or len(it) < 8 or it[2] is not None or it[3] is not None or it[4] is not None:
+        if not it or len(it) < 8 or it[2] is not None:
             self.bad = True
             return
         self.elsize = it[5] if type(it[5]) is int and it[5] >= 0 else None
         self.flags = it[7] if type(it[7]) is int else None
+        if it[3] is not None or it[4] is not None:
+            self._structured(it[3], it[4])
+
+    def _structured(self, names, fields) -> None:
+        """A structured (record) dtype: spec V<n>, the state's elsize n, names a tuple of str and fields exactly
+        those keys, each (dtype, offset[, title]) with a resolved field dtype that fits inside n bytes. It holds
+        objects iff a field does (recomputed here, never taken from the state's flags alone)."""
+        m = _DTYPE_RE.fullmatch(self.spec or "")
+        ok = (m is not None and m.group(1) == "V" and self.elsize == int(m.group(2)) and isinstance(names, _Tup)
+              and isinstance(fields, _Dict) and not fields.overflow and names.items
+              and all(isinstance(n, str) for n in names.items) and len(set(names.items)) == len(names.items)
+              and set(fields.d) == set(names.items))
+        obj = False
+        if ok:
+            for n in names.items:
+                v = fields.d[n]
+                fi = v.items if isinstance(v, _Tup) else None
+                if not fi or len(fi) not in (2, 3) or not isinstance(fi[0], _DType) or type(fi[1]) is not int \
+                        or fi[1] < 0:
+                    ok = False
+                    break
+                fo = fi[0].hasobject()
+                if fo is None:
+                    ok = False
+                    break
+                if fo:
+                    obj = True
+                    continue
+                fs = fi[0].itemsize()
+                if fs is None or fi[1] + fs > self.elsize:
+                    ok = False
+                    break
+        if not ok:
+            self.bad = True
+            return
+        self.field_obj = obj
 
     def hasobject(self):
         if self.bad:
             return None
-        if self.spec.lstrip("<>=|").startswith("O") or (self.flags is not None and self.flags & 1):
+        if self.spec.lstrip("<>=|").startswith("O") or (self.flags is not None and self.flags & 1) or self.field_obj:
             return True
         return False if _DTYPE_RE.fullmatch(self.spec) else None
 
@@ -1130,8 +1179,7 @@ class _Walker:
                 inner = _scan(blobs[0], "<nested>", self.b, self.extra, self.depth + 1, tail_ok=True)
             verdict = inner.verdict if _RANK[inner.verdict] > _RANK[SUSPICIOUS] else SUSPICIOUS
             inner_exec = any(c == "exec" for _v, c, _r in getattr(inner, "hits", ()))
-            for r in inner.__dict__.get("limits", ()):
-                self.r.__dict__.setdefault("limits", []).append(f"(nested) {r}")
+            _carry(self.r, inner, "(nested)")
             self.r.raise_to(verdict, f"{func.full} loads a nested pickle: "
                             + ("; ".join(inner.reasons[:5]) or "inner stream clean"),
                             cls="exec" if inner_exec else None)
@@ -1219,10 +1267,14 @@ class _Walker:
             if name in _STR_PUSH:
                 stack.append(arg if isinstance(arg, str) else _X)
             elif name == "MEMOIZE":
+                if len(memo) >= _MAX_MEMO:
+                    raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
                 memo[len(memo)] = stack[-1] if stack else _X
             elif name in _PUT:
                 if bad or type(arg) is not int:
                     self.memo_unsure = True
+                if len(memo) >= _MAX_MEMO and arg not in memo:
+                    raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
                 memo[arg] = stack[-1] if stack else _X
             elif name in _GET:
                 # plain: a key genuinely absent (index read exactly, every PUT exact) fails the loader
@@ -1454,6 +1506,8 @@ def _plain_walk(data: bytes, start: int, res: ArtifactResult, budget: _Budget, e
                 break
     except _DeadlineHit as e:
         hit = e
+    except _CapHit as e:
+        res.raise_to(UNCHECKED, f"pickle.load reading: {e}", limit=True)
     except (ValueError, EOFError, MemoryError, RecursionError, _Unresolved):
         if partial and f.tell() >= len(data):
             return True
@@ -1467,6 +1521,8 @@ def _plain_walk(data: bytes, start: int, res: ArtifactResult, budget: _Budget, e
         elif cls == "unresolved":
             res.raise_to(SUSPICIOUS, "pickle.load reading (joblib array bytes as opcodes): "
                                      "STACK_GLOBAL operands cannot be resolved statically")
+    for r in scratch.__dict__.get("limits", ()):   # a cap inside this reading left its bytes unjudged too
+        res.raise_to(UNCHECKED, f"pickle.load reading: {r}", limit=True)
     if capped and getattr(scratch, "armed", False):
         res.raise_to(SUSPICIOUS, f"opcode cap {pb.max_ops} reached in the pickle.load reading of joblib array bytes",
                      pin=True, limit=True)
@@ -1530,7 +1586,7 @@ def _scan(data: bytes, name: str, budget: _Budget, extra_allow: frozenset, depth
     except _DeadlineHit:
         pass   # partial: every finding so far stays; the public entry floors the verdict at UNCHECKED
     except _Unresolved as e:
-        res.raise_to(UNCHECKED, str(e))
+        res.raise_to(UNCHECKED, str(e), limit=isinstance(e, _CapHit))
     except (ValueError, EOFError, MemoryError, RecursionError) as e:
         if not (tail_ok and complete):
             res.error = f"{type(e).__name__}: {e}"
@@ -1543,11 +1599,17 @@ def _scan(data: bytes, name: str, budget: _Budget, extra_allow: frozenset, depth
 
 # --- containers -------------------------------------------------------------------------
 
+def _carry(res: ArtifactResult, inner: ArtifactResult, label: str) -> None:
+    """Copy the structured lists armor reads (limits, unchecked) from an inner result."""
+    for key in ("limits", "unchecked"):
+        for r in inner.__dict__.get(key, ()):
+            res.__dict__.setdefault(key, []).append(f"{label}: {r}")
+
+
 def _absorb(res: ArtifactResult, inner: ArtifactResult, label: str) -> None:
-    for r in inner.__dict__.get("limits", ()):
-        res.__dict__.setdefault("limits", []).append(f"{label}: {r}")
+    _carry(res, inner, label)
     for r in inner.reasons:
-        res.raise_to(inner.verdict, f"{label}: {r}")
+        res.raise_to(inner.verdict, f"{label}: {r}", floor=True)   # its unchecked list was carried above
     if _RANK[inner.verdict] > _RANK[res.verdict]:
         res.verdict = inner.verdict
     for g in inner.globals_seen:
@@ -1590,29 +1652,68 @@ def _descr_has_object(descr) -> bool:
     return True
 
 
+class _NpyTooBig(ValueError):
+    pass
+
+
+def _filter_npy_header(text: str) -> str:
+    """numpy.lib.format._filter_header: drop the `L` of Python 2 long literals (`(1L,)`), token by token."""
+    import tokenize
+    tokens, last_num = [], False
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if last_num and tok[0] == tokenize.NAME and tok[1] == "L":
+            continue
+        tokens.append(tok)
+        last_num = tok[0] == tokenize.NUMBER
+    return tokenize.untokenize(tokens)
+
+
+def _npy_header(data: bytes) -> tuple[bool, int]:
+    """(has_object, payload offset) from an .npy prefix, as numpy.load(allow_pickle=True) reads it: v1 header up to
+    65535 bytes, v2/v3 up to 4 GiB (allow_pickle lifts numpy's 10,000-byte max_header_size), a Python 2 header
+    re-read through _filter_header. Raises _NpyTooBig past _NPY_HEADER_HARD, ValueError/SyntaxError when it does
+    not parse."""
+    major = data[6]
+    if major == 1:
+        hlen, start = int.from_bytes(data[8:10], "little"), 10
+    elif major in (2, 3):
+        hlen, start = int.from_bytes(data[8:12], "little"), 12
+    else:
+        raise ValueError(f"npy format version {major}")
+    if hlen > _NPY_HEADER_HARD:
+        raise _NpyTooBig(f"npy header of {hlen} bytes exceeds {_NPY_HEADER_HARD}")
+    if start + hlen > len(data):
+        raise ValueError("npy header runs past the end of the file")
+    raw = data[start:start + hlen]
+    try:
+        text = raw.decode("utf-8" if major == 3 else "latin-1")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    text = text.strip()
+    try:
+        header = ast.literal_eval(text)
+    except SyntaxError:
+        if major > 2:
+            raise
+        header = ast.literal_eval(_filter_npy_header(text).strip())
+    if not isinstance(header, dict):
+        raise ValueError("npy header is not a dict")
+    return _descr_has_object(header["descr"]), start + hlen
+
+
 def _scan_npy(data: bytes, name: str, budget: _Budget, extra: frozenset, depth: int) -> ArtifactResult:
     res = ArtifactResult(path=name, kind="npy", sha256=_sha256(data) if depth == 0 else None)
     try:
-        major = data[6]
-        if major == 1:
-            hlen, start = int.from_bytes(data[8:10], "little"), 10
-        elif major in (2, 3):
-            hlen, start = int.from_bytes(data[8:12], "little"), 12
-        else:
-            raise ValueError(f"npy format version {major}")
-        if hlen > _MAX_NPY_HEADER or start + hlen > len(data):
-            raise ValueError("npy header size out of range")
-        raw = data[start:start + hlen]
-        try:
-            text = raw.decode("utf-8" if major == 3 else "latin-1")
-        except UnicodeDecodeError:
-            text = raw.decode("latin-1")
-        header = ast.literal_eval(text.strip())
-        has_obj = _descr_has_object(header["descr"])
-    except (ValueError, SyntaxError, KeyError, TypeError, IndexError, MemoryError, RecursionError) as e:
-        res.error = f"{type(e).__name__}: {e}"
-        res.raise_to(SUSPICIOUS, f"npy header does not parse ({res.error})")
+        has_obj, payload = _npy_header(data)
+    except _NpyTooBig as e:
+        res.raise_to(UNCHECKED, str(e), limit=True)
         return res
+    except (ValueError, SyntaxError, KeyError, TypeError, IndexError, MemoryError, RecursionError) as e:
+        # nothing was judged: numpy may still read it (its parser differs in corners), so this is not a clean bill
+        res.error = f"{type(e).__name__}: {e}"
+        res.raise_to(UNCHECKED, f"npy header does not parse ({res.error})")
+        return res
+    start, hlen = payload, 0
     if has_obj:   # np.load(allow_pickle=True) unpickles everything after the header
         # np.load reads ONE pickle and ignores what follows (Python-2-written object arrays, e.g. numpy's own
         # tests/data/py2-np0-objarr.npy, end in a stray "\n"). tail_ok: a parse failure after a complete
@@ -2483,7 +2584,7 @@ def _legacy_torch_by_handle(f, path: str, head: bytes, max_ops: int, extra_allow
                 except _Unresolved as u:
                     ok, unresolved = True, u
                 if unresolved is not None:
-                    res.raise_to(UNCHECKED, str(unresolved))
+                    res.raise_to(UNCHECKED, str(unresolved), limit=isinstance(unresolved, _CapHit))
                     break
                 if not ok:
                     res.raise_to(SUSPICIOUS, f"opcode cap {max_ops} reached in the legacy torch streams; "
@@ -2525,7 +2626,7 @@ def _legacy_torch_by_handle(f, path: str, head: bytes, max_ops: int, extra_allow
         res.error = f"{type(e).__name__}: {e}"
         res.raise_to(MALICIOUS, f"truncated or malformed pickle stream ({res.error})")
     except _Unresolved as e:
-        res.raise_to(UNCHECKED, str(e))
+        res.raise_to(UNCHECKED, str(e), limit=isinstance(e, _CapHit))
     except Exception as e:   # noqa: BLE001 — a scanner bug keeps what was already found
         res.error = f"{type(e).__name__}: {e}"
         res.raise_to(UNCHECKED, f"scanner error ({type(e).__name__})")
@@ -2588,6 +2689,16 @@ def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allo
         legacy = _legacy_torch_by_handle(f, path, head, max_ops, extra_allow)
         if legacy is not None:
             return legacy
+    if size > max_bytes and head.startswith(b"\x93NUMPY"):
+        # A non-object .npy is raw numbers after its header: numpy.load never unpickles it, so the header alone
+        # judges it at any size. Object dtype keeps the size rule below (its payload is a pickle).
+        f.seek(0)
+        try:
+            has_obj = _npy_header(f.read(min(size, 12 + _NPY_HEADER_HARD)))[0]
+        except (ValueError, SyntaxError, KeyError, TypeError, IndexError, MemoryError, RecursionError):
+            has_obj = None
+        if has_obj is False:
+            return ArtifactResult(path=path, kind="npy")
     if size > max_bytes:
         kind = _sniff(head, ext, None) or "other"
         res = ArtifactResult(path=path, kind=kind)
