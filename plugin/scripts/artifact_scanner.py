@@ -728,6 +728,30 @@ class _GetAttr(_Loader):
 
 _ATTR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
+# Exact (resolved class, attribute) getattr pairs that are a stdlib pickle reconstructor, not an exec getattr:
+# ZoneInfo.__reduce__ is (ZoneInfo._unpickle, (key, from_cache)), so every tz-aware datetime / pandas Timestamp
+# pickles getattr(zoneinfo.ZoneInfo, '_unpickle'). Accepted ONLY when the getattr result is called at once by REDUCE
+# with (literal tz key, int); any other use of it (memo GET, DUP, container, BUILD, other call route, left on the
+# stack) stays MALICIOUS. See _Recon.
+_GETATTR_RECONSTRUCTORS = frozenset({("zoneinfo.ZoneInfo", "_unpickle")})
+_TZ_KEY = re.compile(r"[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*")
+_TZ_KEY_MAX = 255
+# Opcodes the pickler writes between the reconstructor and its REDUCE: the (key, int) tuple and memo writes.
+_RECON_GAP = frozenset({"MEMOIZE", "PUT", "BINPUT", "LONG_BINPUT", "FRAME", "GET", "BINGET", "LONG_BINGET", "MARK",
+                        "TUPLE", "TUPLE2", "REDUCE", "STRING", "BINSTRING", "SHORT_BINSTRING", "UNICODE", "BINUNICODE",
+                        "SHORT_BINUNICODE", "BINUNICODE8", "INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1",
+                        "LONG4"})
+
+
+class _Recon(_Loader):
+    """Stack item: the result of a sanctioned getattr in _GETATTR_RECONSTRUCTORS. A _Loader so every unmodelled
+    consumer (_pop, _check_items) is MALICIOUS; pending until an immediate REDUCE consumes it (_recon_call)."""
+    __slots__ = ("used",)
+
+    def __init__(self, full: str):
+        super().__init__(full)
+        self.used = False
+
 
 class _Budget:
     """One op counter shared by the top-level scan and every nested scan."""
@@ -1042,6 +1066,7 @@ class _Walker:
         self.seen: set[str] = set()
         self.bad_flagged = False
         self.pending: set = set()   # _GetAttr references not yet consumed by a sanctioned call
+        self.recon_live = None   # the _Recon awaiting its immediate REDUCE: only _RECON_GAP opcodes may run first
         self.data = b""   # the buffer being walked; joblib array skipping needs its length
         self.partial = False   # data is a prefix of the file (handle path): running off its end means "read more"
         self.plain = False   # the pickle.load reading: a NumpyArrayWrapper BUILD is an ordinary BUILD (no skip)
@@ -1120,7 +1145,20 @@ class _Walker:
             if (func.full == "copyreg._reconstructor" and items and isinstance(items[0], _Glob)
                     and _main_single(items[0].full)):
                 return _Inst(items[0].full)
+        if isinstance(func, _Recon):   # only REDUCE may call it (_recon_call); OBJ / NEWOBJ / NEWOBJ_EX may not
+            self.pending.discard(func)
+            self.r.raise_to(MALICIOUS, f"{func.full} called other than by an immediate REDUCE", cls="exec")
+            return _X
         if isinstance(func, _GetAttr):
+            if (items is not None and len(items) == 2 and isinstance(items[0], _Glob) and type(items[1]) is str
+                    and (items[0].full, items[1]) in _GETATTR_RECONSTRUCTORS):
+                self.pending.discard(func)
+                rec = _Recon(f"getattr({items[0].full}, {items[1]!r})")
+                self.pending.add(rec)   # MALICIOUS at stream end unless _recon_call consumes it
+                if self.recon_live is not None:
+                    self.r.raise_to(MALICIOUS, f"{self.recon_live.full} not called before another", cls="exec")
+                self.recon_live = rec
+                return rec
             if (items is not None and len(items) == 2 and isinstance(items[1], str)
                     and _name_too_long(f"{items[0].full}.{items[1]}" if isinstance(items[0], _Glob) else items[1])):
                 self.pending.discard(func)
@@ -1187,6 +1225,21 @@ class _Walker:
                 _note(self.r.globals_seen, f"(nested) {g}")
         return _X
 
+    def _recon_call(self, func: "_Recon", args):
+        """REDUCE of a _Recon straight off the stack: exactly (literal tz key, int). Anything else is MALICIOUS."""
+        self.pending.discard(func)
+        if self.recon_live is not func:
+            self.r.raise_to(MALICIOUS, f"{func.full} not called at once", cls="exec")
+        self.recon_live = None
+        it = args.items if isinstance(args, _Tup) else None
+        if func.used:
+            self.r.raise_to(MALICIOUS, f"{func.full} called more than once", cls="exec")
+        elif (it is None or len(it) != 2 or type(it[0]) is not str or type(it[1]) is not int
+              or len(it[0]) > _TZ_KEY_MAX or not _TZ_KEY.fullmatch(it[0])):
+            self.r.raise_to(MALICIOUS, f"{func.full} called other than with (literal tz key, int)", cls="exec")
+        func.used = True
+        return _R if self.plain else _X
+
     def _slice(self) -> list:
         """Pop items down to (and including) the nearest MARK, oldest first."""
         items = []
@@ -1245,12 +1298,14 @@ class _Walker:
         finally:
             if self.pending:
                 self.pending.clear()
-                self.r.raise_to(MALICIOUS, "dangerous global builtins.getattr not used as getattr(<global>, 'plain_name')", cls="exec")
+                self.r.raise_to(MALICIOUS, "dangerous global builtins.getattr not used as getattr(<global>, 'plain_name')"
+                                           " (or a sanctioned reconstructor getattr not called at once)", cls="exec")
 
     def _stream_run(self, stream: io.BytesIO) -> bool:
         self.stack.clear()
         self.memo.clear()
         self.memo_unsure = False   # a PUT whose index was not read exactly: a "missing" key may be there
+        self.recon_live = None
         stack, memo = self.stack, self.memo
         for opcode, arg, _pos in _genops(stream):
             if self.b.ops >= self.b.max_ops:
@@ -1264,6 +1319,10 @@ class _Walker:
             if bad:
                 self._bad_arg(name, _pos)
                 arg = None
+            if self.recon_live is not None and name not in _RECON_GAP:
+                self.r.raise_to(MALICIOUS, f"{self.recon_live.full} not called at once ({name} in between)",
+                                cls="exec")
+                self.recon_live = None
             if name in _STR_PUSH:
                 stack.append(arg if isinstance(arg, str) else _X)
             elif name == "MEMOIZE":
@@ -1273,13 +1332,20 @@ class _Walker:
             elif name in _PUT:
                 if bad or type(arg) is not int:
                     self.memo_unsure = True
+                    if stack and isinstance(stack[-1], _Recon):   # stored where a later GET cannot be matched
+                        self.r.raise_to(MALICIOUS, f"{stack[-1].full} stored under an unreadable memo index",
+                                        cls="exec")
                 if len(memo) >= _MAX_MEMO and arg not in memo:
                     raise _CapHit(f"pickle memo exceeds {_MAX_MEMO} entries")
                 memo[arg] = stack[-1] if stack else _X
             elif name in _GET:
                 # plain: a key genuinely absent (index read exactly, every PUT exact) fails the loader
                 gone = self.plain and not bad and type(arg) is int and not self.memo_unsure
-                stack.append(memo.get(arg, _N if gone else _X))
+                got = memo.get(arg, _N if gone else _X)
+                if isinstance(got, _Recon):   # a reconstructor reached a second time: not the pickler's shape
+                    self.r.raise_to(MALICIOUS, f"{got.full} reached via memo GET", cls="exec")
+                    got = _X
+                stack.append(got)
             elif name == "MARK":
                 stack.append(_MARK)
             elif name in _INT_PUSH:
@@ -1325,7 +1391,11 @@ class _Walker:
                         return False
                 stack.append(obj if isinstance(obj, (_DType, _Wrap, _Inst)) or self.plain else _X)   # plain: BUILD returns obj
             elif name == "DUP":
-                stack.append(stack[-1] if stack else _X)
+                top = stack[-1] if stack else _X
+                if isinstance(top, _Recon):
+                    self.r.raise_to(MALICIOUS, f"{top.full} duplicated (DUP)", cls="exec")
+                    top = _X
+                stack.append(top)
             elif name == "GLOBAL":
                 module, _, nm = str(arg).partition(" ")
                 stack.append(self._global(module, nm))
@@ -1391,7 +1461,14 @@ class _Walker:
             elif name == "REDUCE":
                 args, func = self._pop_raw(), self._pop_raw()
                 self._check_items([args])
-                stack.append(self._call(func, args.items if isinstance(args, _Tup) else None))
+                if isinstance(func, _Recon):
+                    stack.append(self._recon_call(func, args))
+                else:
+                    if self.recon_live is not None:   # some other call ran before the reconstructor's own
+                        self.r.raise_to(MALICIOUS, f"{self.recon_live.full} not called at once (another REDUCE "
+                                                   f"in between)", cls="exec")
+                        self.recon_live = None
+                    stack.append(self._call(func, args.items if isinstance(args, _Tup) else None))
             else:
                 to_mark, n_pop, n_push = _EFFECTS[name]
                 if to_mark:
