@@ -659,6 +659,7 @@ def test_segment_over_limit_is_unchecked_not_silent(monkeypatch, capsys, evil_di
     cmd = "python3 - <<'EOF'\nimport pickle\n" + "#" + "A" * 300_000 + "\npickle.load(open('evil.pkl','rb'))\nEOF"
     code, err = run(monkeypatch, capsys, cmd, evil_dir)
     assert code == 0 and "UNCHECKED" in err and "too large to analyse" in err
+    assert str(evil_dir / "evil.pkl") in err                     # round 4: the skipped target is named
 
 
 @pytest.mark.parametrize("mb", [2, 4])
@@ -669,6 +670,7 @@ def test_multi_megabyte_commands_return_fast_with_warning(monkeypatch, capsys, e
         code, err = run(monkeypatch, capsys, cmd, evil_dir)
         assert time.monotonic() - t < 2.0
         assert code == 0 and "too large to analyse" in err
+        assert str(evil_dir / "evil.pkl") in err                 # round 4: the skipped target is named
 
 
 # N3: git's own gitdir rule.

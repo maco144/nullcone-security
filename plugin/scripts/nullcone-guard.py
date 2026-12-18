@@ -292,9 +292,17 @@ _MAX_DEPTH = 3
 _SHLEX_MAX = 256 * 1024           # per segment
 _SHLEX_TOTAL = 512 * 1024         # per hook call
 _SHLEX_SPENT = [0]
-_MAX_COMMAND = 1024 * 1024        # past this a command is not segmented at all (pathological input
-                                  # like 4 M of ';' cost seconds per pass): artifact and model checks
-                                  # report it too large; indicator checks still run
+# Segmentation cost is bounded by WORK, not raw length (round 4): a 1.2 MB data heredoc or a long
+# plain argument is consumed by regex runs and costs nothing, while 4 M of ';' / '$' / "''" costs one
+# Python step per operator or quote. Past _SEG_STEPS such steps _segments raises _TooComplex: the
+# artifact check reports it UNCHECKED (naming every loader target a regex prefilter finds), the model
+# and reach checks fail closed, and handle_bash prints a note.
+_SEG_STEPS = 200_000
+_COMPLEX = [False]                # set when _TooComplex fired in this hook call (for handle_bash's note)
+
+
+class _TooComplex(Exception):
+    """A command with more shell operators / quotes than _SEG_STEPS."""
 _SH_WS_RE = re.compile(r"[ \t\r\n]+")
 
 
@@ -494,44 +502,116 @@ _FETCH_API_RE = re.compile(
     r"\b(?:import|from)\s+(?:socket|requests|http|ssl|asyncio|twisted|websocket|websockets|dns)\b|"
     r"\brequire\s*\(\s*['\"](?:node:)?(?:https?|http2|net|dgram|dns|tls|child_process)['\"]|"
     r"\bDeno\.|\bBun\.", re.I)
+
+
+def _top_alternatives(pattern: str) -> list[str]:
+    """The top-level `|` branches of a regex source (escapes, classes and groups respected)."""
+    alts, cur, depth, i = [], [], 0, 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            cur.append(pattern[i:i + 2]); i += 2
+            continue
+        if c == "[":
+            j = pattern.index("]", i + 2 if pattern[i + 1:i + 2] in ("]", "^") else i + 1)
+            cur.append(pattern[i:j + 1]); i = j + 1
+            continue
+        depth += c == "("
+        depth -= c == ")"
+        if c == "|" and depth == 0:
+            alts.append("".join(cur)); cur = []
+        else:
+            cur.append(c)
+        i += 1
+    return alts + ["".join(cur)]
+
+
+# _FETCH_API_RE costs ~0.4 µs/char (52 case-insensitive branches tried at every position: 1.6 s on
+# 4 MB). For big code each branch runs alone on the casefolded text, where its literal prefix makes
+# sre skip ahead; a leading \b is checked by hand. Same answer (fuzzed), ~30x faster.
+_FETCH_FAST = [(re.compile(a[2:].lower() if a.startswith(r"\b") else a.lower()), a.startswith(r"\b"))
+               for a in _top_alternatives(_FETCH_API_RE.pattern)]
+_FETCH_FAST_MIN = 64 * 1024
+
+
+def _fetch_api(code: str) -> bool:
+    """Does this interpreter source call anything that can open a connection (_FETCH_API_RE)?
+    Linear on any size: oversize code is still searched (round 4), never assumed inert."""
+    if len(code) <= _FETCH_FAST_MIN:
+        return bool(_FETCH_API_RE.search(code))
+    low = code.casefold()
+    for rx, bounded in _FETCH_FAST:
+        if not bounded:
+            if rx.search(low):
+                return True
+            continue
+        for m in rx.finditer(low):
+            k = m.start()
+            if k == 0 or not (low[k - 1].isalnum() or low[k - 1] == "_"):
+                return True
+    return False
+
+
 # Commands that carry text, never fetch: version control bookkeeping, issue trackers, our CLI.
 _MENTION_COMMANDS = frozenset({"gh", "glab", "nullcone", "tee", "touch", "mkdir", "cp", "mv",
                                "rm", "ln", "chmod", "chown", "true", "false", "test", "["})
 _HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _HD_MARK = "__NCHEREDOC{}__"
+_HD_END_RE = re.compile(r"(?m)^[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)[^\S\n]*$")
+_HD_COMPILED = 64                 # distinct delimiters given their own compiled end pattern
 
 
 def _split_heredocs(command: str):
-    """(command with heredoc bodies replaced by markers, [bodies]). Unterminated → as-is."""
-    out, bodies = [], []
-    lines = command.split("\n")
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    """(command with heredoc bodies replaced by markers, [bodies]). Unterminated → as-is.
+    Only lines carrying `<<` are visited and a body's end is found by regex: a per-line loop cost
+    seconds on 4 M newlines. Same result as the line loop it replaces (fuzzed)."""
+    if "<<" not in command:
+        return command, []
+    out, bodies, ends = [], [], {}
+    pos, n = 0, len(command)
+    while pos <= n:
+        m = _HEREDOC_RE.search(command, pos)
+        if not m:
+            out.append(command[pos:])
+            break
+        ls = command.rfind("\n", 0, m.start()) + 1
+        le = command.find("\n", m.start())
+        le = n if le < 0 else le
+        line = command[ls:le]
         pending = []
 
-        def mark(m):
-            if m.start() > 0 and line[m.start() - 1] == "<":      # <<< here-string
-                return m.group(0)
-            pending.append((m.group(1) == "-", m.group(3)))
+        def mark(mm):
+            if mm.start() > 0 and line[mm.start() - 1] == "<":    # <<< here-string
+                return mm.group(0)
+            pending.append((mm.group(1) == "-", mm.group(3)))
             bodies.append("")
             return " " + _HD_MARK.format(len(bodies) - 1) + " "
-        line2 = _HEREDOC_RE.sub(mark, line)
-        out.append(line2)
-        i += 1
+        out.append(command[pos:ls] + _HEREDOC_RE.sub(mark, line))
+        pos = le + 1
         first = len(bodies) - len(pending)
         for k, (strip_tabs, delim) in enumerate(pending):
-            buf = []
-            while i < len(lines):
-                ln = lines[i].lstrip("\t") if strip_tabs else lines[i]
-                i += 1
-                if ln.strip() == delim:
-                    break
-                buf.append(lines[i - 1])
-            else:
+            # the body ends at a line that is the delimiter once stripped (leading tabs for <<-)
+            if pos > n:
+                return command, []
+            e = None
+            end = ends.get(delim)
+            if end is None and len(ends) < _HD_COMPILED:
+                end = ends[delim] = re.compile(r"(?m)^[^\S\n]*" + re.escape(delim) + r"[^\S\n]*$")
+            if end is not None:
+                e = end.search(command, pos)
+            else:                                                   # many distinct delimiters: no
+                for c in _HD_END_RE.finditer(command, pos):         # compile per delimiter, still linear
+                    if c.group(1) == delim:
+                        e = c
+                        break
+            if not e:
                 return command, []                                  # unterminated: no change
-            bodies[first + k] = "\n".join(buf)
-    return "\n".join(out), bodies
+            bodies[first + k] = command[pos:max(pos, e.start() - 1)] if e.start() > pos else ""
+            pos = command.find("\n", e.start())
+            pos = n + 1 if pos < 0 else pos + 1
+        if pos <= n:
+            out.append("\n")
+    return "".join(out), bodies
 
 
 _SEG_PLAIN_RE = re.compile(r"[^'\"\\;&|\n`$]+")
@@ -543,9 +623,15 @@ def _segments(text: str, ops: Optional[list] = None):
     double quotes). None when quotes don't balance — the caller falls back to fail-closed.
     ops: if given, filled in parallel with the result: the operator that ENDED each segment
     ("|", "||", "&&", "|&", ";", "&", "\\n", "`", "$(" or "" for the last).
-    Runs of ordinary characters are consumed by regex: a per-character loop took 3.6 s on 4 MB."""
+    Runs of ordinary characters are consumed by regex: a per-character loop took 3.6 s on 4 MB.
+    Raises _TooComplex past _SEG_STEPS loop steps (one per operator / quote / escape)."""
     segs, cur, q, i, n, ends = [], [], None, 0, len(text), []
+    steps = 0
     while i < n:
+        steps += 1
+        if steps > _SEG_STEPS:
+            _COMPLEX[0] = True
+            raise _TooComplex(f"more than {_SEG_STEPS} shell operators, quotes or escapes")
         if q == "'":
             j = text.find("'", i)
             if j < 0:
@@ -604,6 +690,58 @@ def _shlex_room(n: int) -> bool:
     return n <= _SHLEX_MAX and _SHLEX_SPENT[0] + n <= _SHLEX_TOTAL
 
 
+_FS_PLAIN_RE = re.compile(r"[^ \t\r\n'\"\\]+")
+_FS_WS_RE = re.compile(r"[ \t\r\n]+")
+_FS_DQ_RE = re.compile(r'[^"\\]+')
+
+
+def _fast_split(s: str) -> Optional[list[str]]:
+    """shlex.split(s, posix=True) without shlex's per-character cost (fuzzed equal on 300k inputs);
+    None where shlex raises (unbalanced quote, trailing backslash). Cost is one step per quote /
+    escape / blank run, and every caller has already been through _segments' step bound."""
+    toks, cur, have, i, n = [], [], False, 0, len(s)
+    while i < n:
+        m = _FS_PLAIN_RE.match(s, i)
+        if m:
+            cur.append(m.group(0)); have = True; i = m.end()
+            continue
+        c = s[i]
+        if c in " \t\r\n":
+            if have:
+                toks.append("".join(cur)); cur = []; have = False
+            i = _FS_WS_RE.match(s, i).end()
+            continue
+        have = True
+        if c == "\\":
+            if i + 1 >= n:
+                return None
+            cur.append(s[i + 1]); i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return None
+            cur.append(s[i + 1:j]); i = j + 1
+            continue
+        i += 1                                                      # double quotes
+        while True:
+            m = _FS_DQ_RE.match(s, i)
+            if m:
+                cur.append(m.group(0)); i = m.end()
+            if i >= n:
+                return None
+            if s[i] == '"':
+                i += 1
+                break
+            if i + 1 >= n:
+                return None
+            nx = s[i + 1]
+            cur.append(nx if nx in '"\\' else "\\" + nx); i += 2
+    if have:
+        toks.append("".join(cur))
+    return toks
+
+
 def _qtokens(segment: str) -> list[str]:
     # shlex costs ~0.7 s/MB; on a multi-MB segment it ran for tens of seconds (toward the 60 s
     # hook timeout). Without quotes or backslashes str.split() is exactly what shlex returns.
@@ -613,7 +751,8 @@ def _qtokens(segment: str) -> list[str]:
     if not any(c in segment for c in "'\"\\"):
         return [x for x in _SH_WS_RE.split(segment) if x]          # shlex's whitespace: ASCII only
     if not _shlex_room(len(segment)):
-        return _tokens(segment)
+        toks = _fast_split(segment)                                 # same tokens, linear cost
+        return toks if toks is not None else _tokens(segment)
     _SHLEX_SPENT[0] += len(segment)
     try:
         return shlex.split(segment, posix=True)
@@ -628,11 +767,9 @@ def _hub_urls(text: str) -> list[list[str]]:
 def _code_refs(code: str) -> list[list[str]]:
     """Interpreter source: hub URLs count only if the code can fetch."""
     found = [_canonical_model_refs(r, "huggingface") for r in _PY_HF_RE.findall(code)]
-    # Oversize code is not analysed (the fetch-API search took 1.6 s on 4 MB): it is a MENTION,
-    # never a block, and handle_bash prints a "too large to analyse" note (0.1.10's doc heredocs).
-    if len(code) > _SHLEX_MAX:
-        return []
-    if _FETCH_API_RE.search(code):
+    # Any size is searched (round 4): padding code past 256 KiB must not turn a fetch of a known-bad
+    # model into a mention. _fetch_api is linear; only shlex was ever the cost.
+    if _fetch_api(code):
         found += _hub_urls(code)
     return found
 
@@ -670,9 +807,13 @@ def _strip_data_heredocs(command: str) -> str:
         a heredoc (python3 - <<EOF) or as -c/-e CODE. 0.1.7 drew this line for model refs
         only; the general IOC path still failed closed on every python heredoc that wrote a
         note naming an IOC (2026-12-16, TunnelVX ingest).
-    Everything else is kept — other bodies appended as lines — and still fails closed."""
-    text, bodies = _split_heredocs(command)
-    segs = _segments(text)
+    Everything else is kept — other bodies appended as lines — and still fails closed, as does a
+    command too complex to segment (_TooComplex)."""
+    try:
+        text, bodies = _split_heredocs(command)
+        segs = _segments(text)
+    except _TooComplex:
+        return command
     if segs is None:
         return command
     out, keep, changed = [], [], bool(bodies)
@@ -683,15 +824,14 @@ def _strip_data_heredocs(command: str) -> str:
         i = _head_index(toks)
         head = os.path.basename(toks[i]).lower() if i >= 0 else ""
         code_at = _interp_code_arg(toks, i)
-        if code_at is not None and (len(toks[code_at]) > _SHLEX_MAX or not _FETCH_API_RE.search(toks[code_at])):
+        if code_at is not None and not _fetch_api(toks[code_at]):
             bare = shlex.join(toks[:code_at] + toks[code_at + 1:])  # inert code: drop it
             changed = True
         out.append(bare)
         if not ids or head in _INERT_COMMANDS or head in _MENTION_COMMANDS:
             continue
         for k in ids:
-            if (i >= 0 and _stdin_interp(toks, i)
-                    and (len(bodies[k]) > _SHLEX_MAX or not _FETCH_API_RE.search(bodies[k]))):
+            if i >= 0 and _stdin_interp(toks, i) and not _fetch_api(bodies[k]):
                 continue                                            # inert interpreter code
             keep.append(bodies[k])
     if not changed:
@@ -701,12 +841,19 @@ def _strip_data_heredocs(command: str) -> str:
 
 def _model_refs_in(command: str, _depth: int = 0) -> list[list[str]]:
     """Canonical [repo, account] lists for every model a command would download."""
-    if len(command) > _MAX_COMMAND:
-        return []                       # too large to analyse: a mention (handle_bash prints a note)
     if _depth > _MAX_DEPTH:
         return [r for r in _hub_urls(command) if r]                 # too deep — fail closed
-    text, bodies = _split_heredocs(command)
-    segs = _segments(text)
+    try:
+        text, bodies = _split_heredocs(command)
+    except _TooComplex:
+        text, bodies = None, []
+    try:
+        segs = _segments(text) if text is not None else None
+    except _TooComplex:
+        # Too complex to segment (handle_bash prints a note): fail closed on every hub URL outside
+        # heredoc bodies, and in bodies that can fetch. Data bodies stay mentions.
+        return [r for r in _hub_urls(text) + [x for b in bodies if _fetch_api(b) for x in _code_refs(b)]
+                + [_canonical_model_refs(x, "huggingface") for x in _PY_HF_RE.findall(text)] if r]
     if segs is None:                                                # unbalanced quotes
         return [r for r in _hub_urls(command) + [_canonical_model_refs(x, "huggingface")
                 for x in _PY_HF_RE.findall(command)] if r]
@@ -1176,6 +1323,7 @@ def _scan_code(sc: _ArtifactScan, code: str, cwd: str, where: str = "interpreter
         sc.note("UNCHECKED", where, f"{len(code)} bytes",
                 f"code too large to analyse (> {_MAX_ANALYSE // 1024} KiB); pickle loads / native "
                 "libraries in it were not checked")
+        _prefilter_targets(sc, code, cwd, "code too large to analyse")
         return
     loader, loads = _calls_pickle_loader(code)
     native = "ctypes" in code and _CTYPES_RE.search(code)
@@ -1551,16 +1699,76 @@ def _scan_exec_path(sc: _ArtifactScan, raw: str, cwd: str, label: str) -> None:
 
 # --- the walk -----------------------------------------------------------------------------------
 
+# Prefilter for text a size / complexity gate skips (round 4): every gate that fires must still
+# NAME the explicit loader targets it skips. Linear regexes over the raw text: loader-call
+# arguments, `-m pickle` arguments and redirects, and literal paths with an artifact extension.
+# Existing ones are named UNCHECKED; nothing is scanned or opened.
+_PF_HINTS = ("pickle", "torch", "joblib", "dill", "numpy", "pandas", "np.", "pd.", "ctypes", "cdll", "dll(",
+             "loadlibrary", "dlopen", ".pyc", "ld_preload", "dyld_insert")
+_PF_CALL_RE = re.compile(r"""(?:load|loads|read_pickle|Unpickler|CDLL|PyDLL|WinDLL|LoadLibrary\w*|dlopen)"""
+                         r"""\s*\(\s*(?:open\s*\(\s*)?[rRbBuUfF]{0,2}(['"])([^'"\n]{1,4096})\1""")
+_PF_PATH_RE = re.compile(r"(?<![\w./~+-])[\w./~+-]{1,4096}\.(?:pkl|pickle|pck|pcl|pt|pth|joblib|jbl|npy|npz|"
+                         r"ckpt|dill|sav|pyc|so|dylib|dll|bin|p|dat)(?![\w])", re.I)
+_PF_MPICKLE_RE = re.compile(r"-m\s*(?:c|_)?pickle\b([^;&|\n]*)")
+_PF_REDIR_RE = re.compile(r"<\s*([^\s;&|<>()]+)")
+_PF_MAX = 4096
+_REDIR_IN_RE = re.compile(r"^0?<(?![<(&>])(.*)$", re.S)
+
+
+def _prefilter_targets(sc: _ArtifactScan, text: str, cwd: str, why: str) -> None:
+    """Name (UNCHECKED, in full) every existing file the skipped text may load or run."""
+    try:
+        low = text.casefold() if text else ""
+        if not any(h in low for h in _PF_HINTS):
+            return
+        cands: dict = {}
+
+        def add(x: str) -> None:
+            x = x.strip().strip("'\"")
+            if x and len(cands) < _PF_MAX:
+                cands.setdefault(x, None)
+        for m in _PF_CALL_RE.finditer(text):
+            add(m.group(2))
+        for m in _PF_MPICKLE_RE.finditer(text):
+            for a in m.group(1).split():
+                if not a.startswith(("-", ">")):
+                    add(a.lstrip("<"))
+        if "pickle" in text:
+            for m in _PF_REDIR_RE.finditer(text):
+                add(m.group(1))
+        for m in _PF_PATH_RE.finditer(text):
+            add(m.group(0))
+        files, special = [], []
+        for x in cands:
+            p = _resolve(cwd, x)
+            kind = _path_kind(p)
+            if kind == "file":
+                files.append(p)
+            elif kind == "special":
+                special.append(p)
+        _skipped(sc, "files the skipped text may load or run", list(dict.fromkeys(files + special)),
+                 f"{why}; not scanned", explicit=True)
+    except Exception:                                               # noqa: BLE001 — naming is best effort
+        pass
+
+
 def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) -> None:
     if not command:
         return
     if depth > _MAX_DEPTH:
         sc.note("UNCHECKED", "nested shell code", command[:80],
                 f"nested deeper than {_MAX_DEPTH} shells; not analysed")
+        _prefilter_targets(sc, command, cwd, "nested too deep to analyse")
         return
-    text, bodies = _split_heredocs(command)
     ops: list = []
-    segs = _segments(text, ops)
+    try:
+        text, bodies = _split_heredocs(command)
+        segs = _segments(text, ops)
+    except _TooComplex as e:
+        sc.note("UNCHECKED", "command", f"{len(command)} bytes",
+                f"command too complex to analyse ({e}); artifacts it may load or run were not checked")
+        _prefilter_targets(sc, command, cwd, "command too complex to analyse")
+        return
     if segs is None:
         segs = [s for s in _SEGMENT_RE.split(text) if s.strip()]
         ops = [";"] * len(segs)                                     # unknown operators: no pipes
@@ -1575,6 +1783,7 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
             sc.note("UNCHECKED", "command segment", bare.lstrip()[:60] + "…",
                     f"command too large to analyse ({len(bare)} bytes > {_MAX_ANALYSE // 1024} KiB); "
                     "artifacts it may load or run were not checked")
+            _prefilter_targets(sc, bare + "\n" + body, cwd, "command segment too large to analyse")
             stdin_files = []
             continue
         if any(c in bare for c in "'\"\\") and not _shlex_room(len(bare)):
@@ -1583,6 +1792,7 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
                         f"command too large to analyse (over {_SHLEX_TOTAL // 1024} KiB of quoted text); "
                         "this and later segments were not checked")
             sc.over_total = True
+            _prefilter_targets(sc, bare + "\n" + body, cwd, "over the guard's quoted-text budget")
             stdin_files = []
             continue
         toks = _qtokens(bare)
@@ -1590,6 +1800,22 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
         if toks:
             toks[0] = toks[0].lstrip("({")
         toks = [t for t in toks if t]
+        # `< X` / `<X` / `0< X` anywhere in the segment is its stdin (the last one wins); leading
+        # ones (`< evil.pkl python3 -m pickle`) are dropped so the command word is found
+        redir, k = None, 0
+        while k < len(toks):
+            m = _REDIR_IN_RE.match(toks[k])
+            if not m or not (m.group(1) or k + 1 < len(toks)):
+                break
+            redir, k = (m.group(1), k + 1) if m.group(1) else (toks[k + 1], k + 2)
+        toks = toks[k:]
+        for k, t in enumerate(toks):
+            m = _REDIR_IN_RE.match(t)
+            if m and (m.group(1) or k + 1 < len(toks)):
+                redir = m.group(1) or toks[k + 1]
+        if redir:
+            got = _resolve(cwd, redir)
+            prev_stdin = [got] if got else prev_stdin
         i = _head_index(toks)
         if i < 0:
             continue
@@ -1598,7 +1824,7 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
         if head in ("cat", "zcat", "pv"):
             stdin_files = [p for p in (_resolve(cwd, a) for a in toks[i + 1:] if not a.startswith("-")) if p]
         elif head == "tee":
-            stdin_files = prev_stdin                                # passes its stdin through; args are outputs
+            stdin_files = prev_stdin            # passes its stdin (pipe or its own `< X`) through
 
         for t in toks[:i]:                                          # LD_PRELOAD=./x.so cmd
             if t.startswith(("LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=")):
@@ -1771,11 +1997,7 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
     try:
         cwd = cwd if cwd and _isdir(cwd) else os.getcwd()
         sc = _ArtifactScan(cwd)
-        if len(command) > _MAX_COMMAND and not is_code:
-            sc.note("UNCHECKED", "command", f"{len(command)} bytes",
-                    f"command too large to analyse (> {_MAX_COMMAND // 1024} KiB); artifacts it may load "
-                    "or run were not checked")
-        elif is_code:
+        if is_code:
             _scan_code(sc, command, cwd, context)
         else:
             _artifact_walk(sc, command, cwd)
@@ -1812,14 +2034,17 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
     if not command:
         return
     _SHLEX_SPENT[0] = 0
+    _COMPLEX[0] = False
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
     handle_artifacts(command, cwd, context, session_id)
-    if len(command) > _SHLEX_MAX or _SHLEX_SPENT[0] > _SHLEX_TOTAL - _SHLEX_MAX:
-        print(f"NULLCONE NOTE: command too large to analyse fully ({len(command)} bytes): model-download "
-              "checks used a plain whitespace split, and interpreter code over "
-              f"{_SHLEX_MAX // 1024} KiB counts as a mention (warned, never blocked). Indicator checks still ran.",
-              file=sys.stderr)
     handle_model_fetch(command, context, on_block)
+    if _COMPLEX[0] or len(command) > _SHLEX_MAX or _SHLEX_SPENT[0] > _SHLEX_TOTAL - _SHLEX_MAX:
+        print(f"NULLCONE NOTE: command too large to analyse fully ({len(command)} bytes)"
+              + (": too many shell operators / quotes to segment, so model-download and reach checks failed "
+                 "closed on its URLs" if _COMPLEX[0] else
+                 ": it was tokenised without shlex; interpreter code of any size was still searched for fetch "
+                 "APIs (code with none is a mention)")
+              + ". Indicator checks still ran.", file=sys.stderr)
     indicators = _extract_indicators(command)
     if not any(indicators.values()):
         return
@@ -1980,7 +2205,7 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
         vals = {h["value"] for h in hits}
         if is_shell:
             reached |= _reaching_values(_strip_data_heredocs(code), vals)
-        elif _FETCH_API_RE.search(code) or _NET_WORD_RE.search(code):
+        elif _fetch_api(code) or _NET_WORD_RE.search(code):
             reached |= _present(vals, code)
     # A hash is never a destination (see handle_bash).
     reached = {v for v in reached if not any(h["value"] == v and _is_hash(h) for h in hits)}

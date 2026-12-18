@@ -36,7 +36,8 @@ Every Claude Code session is now protected:
 - scripts that load pickles internally (`python train.py` that calls `torch.load` itself: only its imported `.pyc` files are checked, not what it loads);
 - repo dumpers recognised by name only (`git-dumper`, `GitHack`, `goop`, `wget -r …/.git/`). A renamed dumper is caught at the next `git` command in the dump, unless its own checkout already ran the trap.
 - ANSI-C quoting (`python3 -c $'…'`) is not decoded, so code written that way is not read.
-- A command segment or code body over 256 KiB is not parsed. It is reported UNCHECKED ("command too large to analyse"), not scanned.
+- A command segment or code body over 256 KiB is not parsed for artifacts. It is reported UNCHECKED ("command too large to analyse"), and every existing file it appears to load (loader-call arguments, `-m pickle` arguments and redirects, paths with an artifact extension) is named, not scanned. Heredoc data bodies never count toward this limit. The known-bad URL / model checks still search code of any size for fetch APIs.
+- A command with more than 200,000 shell operators, quotes or escapes is not segmented. It is reported UNCHECKED ("too complex to analyse") with the same named targets, and the URL / model checks fail closed on it.
 - A cached `.pyc` whose sibling source is over ~45 KB is reported UNCHECKED, never compared: it cannot be parsed within the guard's deadline. Use `nullcone scan-artifact` or the armor shim for those.
 
 **Optional: share blocked skills (`export NULLCONE_TELEMETRY=1`, off by default).** When a skill's load-time line reaches a known indicator, the guard submits the skill file's hash as an IOC so other agents see it. It sends only the SHA-256 of the skill file and the already-public indicator it reached, never the skill's name, path, content or command line. Reports land unverified and cannot block anyone until independent feeds corroborate them.
