@@ -629,16 +629,20 @@ class ArtifactResult:
     globals_seen: list[str] = field(default_factory=list)
     error: str | None = None
 
-    def raise_to(self, verdict: str, reason: str, pin: bool = False, cls: str | None = None) -> None:
+    def raise_to(self, verdict: str, reason: str, pin: bool = False, cls: str | None = None,
+                 limit: bool = False) -> None:
         """Raise the verdict (never lowers it) and record why. Past _MAX_LISTED reasons the text is
         counted in "+N more" unless it raises the verdict or is `pin`ned (cap/deadline status).
         cls: the finding's class where it is raised ("exec": a dangerous / file- or exec-capable global, dunder,
         getattr resolution or nested loader; "unresolved": a STACK_GLOBAL whose operands are not static). Classed
-        findings are kept in `hits` (not serialised) so the plain-pickle reading can keep exactly those."""
+        findings are kept in `hits` (not serialised) so the plain-pickle reading can keep exactly those.
+        limit: the finding is "not verified because a cap was reached" (never the deadline); kept in `limits`."""
         if cls is not None and getattr(self, "armed", True):
             self.__dict__.setdefault("hits", []).append((verdict, cls, reason))
         if verdict == MALICIOUS:   # every MALICIOUS finding, classed or not (uncapped; not serialised): armor reads it
             self.__dict__.setdefault("malicious", []).append(reason)
+        if limit:   # a size / decompression / member / opcode cap stopped the scan (uncapped; not serialised): armor
+            self.__dict__.setdefault("limits", []).append(reason)   # fails closed on these in block mode
         rising = _RANK[verdict] > _RANK[self.verdict]
         if rising:
             self.verdict = verdict
@@ -722,10 +726,11 @@ _ATTR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 class _Budget:
     """One op counter shared by the top-level scan and every nested scan."""
-    __slots__ = ("ops", "max_ops", "nested_bytes", "max_decompressed", "decompressed")
+    __slots__ = ("ops", "max_ops", "nested_bytes", "max_decompressed", "decompressed", "max_member")
 
-    def __init__(self, max_ops: int, max_decompressed: int | None = None):
+    def __init__(self, max_ops: int, max_decompressed: int | None = None, max_member: int | None = None):
         self.max_decompressed = MAX_DECOMPRESSED_BYTES if max_decompressed is None else max_decompressed
+        self.max_member = MAX_ZIP_MEMBER_BYTES if max_member is None else max_member
         self.decompressed = 0   # ONE counter for every inflate in this scan (gzip -> zip -> member -> nested)
         self.ops = 0
         self.max_ops = max_ops
@@ -1114,7 +1119,8 @@ class _Walker:
         elif self.depth >= _MAX_NESTED_DEPTH:
             self.r.raise_to(MALICIOUS, f"{func.full} nested deeper than {_MAX_NESTED_DEPTH} levels", cls="exec")
         elif self.b.nested_bytes + len(blobs[0]) > _MAX_NESTED_BYTES:
-            self.r.raise_to(SUSPICIOUS, f"{func.full}: nested byte budget exhausted; opcodes unscanned")
+            self.r.raise_to(SUSPICIOUS, f"{func.full}: nested byte budget exhausted; opcodes unscanned",
+                            limit=True)
         else:
             self.b.nested_bytes += len(blobs[0])
             if blobs[0][:4] == b"PK\x03\x04":   # torch >= 1.6 zip container
@@ -1124,6 +1130,8 @@ class _Walker:
                 inner = _scan(blobs[0], "<nested>", self.b, self.extra, self.depth + 1, tail_ok=True)
             verdict = inner.verdict if _RANK[inner.verdict] > _RANK[SUSPICIOUS] else SUSPICIOUS
             inner_exec = any(c == "exec" for _v, c, _r in getattr(inner, "hits", ()))
+            for r in inner.__dict__.get("limits", ()):
+                self.r.__dict__.setdefault("limits", []).append(f"(nested) {r}")
             self.r.raise_to(verdict, f"{func.full} loads a nested pickle: "
                             + ("; ".join(inner.reasons[:5]) or "inner stream clean"),
                             cls="exec" if inner_exec else None)
@@ -1428,7 +1436,7 @@ def _plain_walk(data: bytes, start: int, res: ArtifactResult, budget: _Budget, e
     The reading is armed at the first wrapper BUILD and stays armed for every later load."""
     scratch = ArtifactResult(path=res.path, kind="pickle")
     scratch.armed = False
-    pb = _Budget(budget.max_ops, budget.max_decompressed)
+    pb = _Budget(budget.max_ops, budget.max_decompressed, budget.max_member)
     pb.nested_bytes = nb0
     w = _Walker(scratch, pb, extra, depth)
     w.plain, w.data = True, data
@@ -1461,7 +1469,7 @@ def _plain_walk(data: bytes, start: int, res: ArtifactResult, budget: _Budget, e
                                      "STACK_GLOBAL operands cannot be resolved statically")
     if capped and getattr(scratch, "armed", False):
         res.raise_to(SUSPICIOUS, f"opcode cap {pb.max_ops} reached in the pickle.load reading of joblib array bytes",
-                     pin=True)
+                     pin=True, limit=True)
     if hit:
         raise hit
     return False
@@ -1507,12 +1515,12 @@ def _scan(data: bytes, name: str, budget: _Budget, extra_allow: frozenset, depth
                 capped = True
                 if depth:
                     res.raise_to(SUSPICIOUS, f"opcode budget {max_ops} exhausted in nested pickle; opcodes unscanned",
-                                 pin=True)
+                                 pin=True, limit=True)
                     break
                 # Cap reached. The rest is NOT walked just to count it (that doubled the worst case).
                 res.raise_to(SUSPICIOUS, f"opcode cap {max_ops} reached; "
                              f"{total - getattr(walker, 'cap_pos', stream.tell())} bytes unscanned",
-                             pin=True)
+                             pin=True, limit=True)
                 break
             complete += 1
         if any_wrapped and count is not None:
@@ -1536,6 +1544,8 @@ def _scan(data: bytes, name: str, budget: _Budget, extra_allow: frozenset, depth
 # --- containers -------------------------------------------------------------------------
 
 def _absorb(res: ArtifactResult, inner: ArtifactResult, label: str) -> None:
+    for r in inner.__dict__.get("limits", ()):
+        res.__dict__.setdefault("limits", []).append(f"{label}: {r}")
     for r in inner.reasons:
         res.raise_to(inner.verdict, f"{label}: {r}")
     if _RANK[inner.verdict] > _RANK[res.verdict]:
@@ -1697,7 +1707,7 @@ def _scan_zip_members(data, is_bytes, res, budget, extra, depth, max_total) -> N
     big = _zip_cd_bound(data, is_bytes)
     if big:
         res.kind = "zip"
-        res.raise_to(UNCHECKED, big)
+        res.raise_to(UNCHECKED, big, limit=True)
         return
     try:
         zf = zipfile.ZipFile(io.BytesIO(data) if is_bytes else data)
@@ -1720,12 +1730,13 @@ def _scan_zip_members(data, is_bytes, res, budget, extra, depth, max_total) -> N
                 res.raise_to(UNCHECKED, f"{info.filename}: encrypted member")
                 continue
             room = max(0, budget.max_decompressed - budget.decompressed)
-            mlimit = min(MAX_ZIP_MEMBER_BYTES, room)
+            mlimit = min(budget.max_member, room)
             if info.file_size > mlimit:
-                res.raise_to(UNCHECKED, f"{info.filename}: member exceeds limit ({info.file_size} bytes declared)")
+                res.raise_to(UNCHECKED, f"{info.filename}: member exceeds limit ({info.file_size} bytes declared)",
+                             limit=True)
                 continue
             if extracted + info.file_size > max_total:
-                res.raise_to(UNCHECKED, f"{info.filename}: zip extraction budget exhausted")
+                res.raise_to(UNCHECKED, f"{info.filename}: zip extraction budget exhausted", limit=True)
                 continue
             pieces: list[bytes] = []
             got = 0
@@ -1751,7 +1762,7 @@ def _scan_zip_members(data, is_bytes, res, budget, extra, depth, max_total) -> N
                 budget.nested_bytes += got
             over = got > mlimit
             if problem:
-                res.raise_to(SUSPICIOUS if got and not over else UNCHECKED, f"{info.filename}: {problem}")
+                res.raise_to(SUSPICIOUS if got and not over else UNCHECKED, f"{info.filename}: {problem}", limit=over)
             if not got or over:
                 continue
             member = b"".join(pieces)
@@ -1994,7 +2005,7 @@ def _probe_prefix(data: bytes, partial: bool) -> bool:
 
 
 def _h_zip(c: _Ctx) -> ArtifactResult:
-    return _scan_zip(c.data, c.name, c.budget, c.extra, 0, MAX_FILE_BYTES)
+    return _scan_zip(c.data, c.name, c.budget, c.extra, 0, max(MAX_FILE_BYTES, c.budget.max_decompressed))
 
 
 def _h_npy(c: _Ctx) -> ArtifactResult:
@@ -2016,7 +2027,7 @@ def _h_compressed(c: _Ctx) -> ArtifactResult:
         res.raise_to(UNCHECKED, f"compressed with {ck[12:]}; cannot be scanned without a third-party decoder")
         return res
     if c.layers >= _MAX_COMPRESSION_LAYERS:
-        res.raise_to(SUSPICIOUS, f"compression nested more than {_MAX_COMPRESSION_LAYERS} layers")
+        res.raise_to(SUSPICIOUS, f"compression nested more than {_MAX_COMPRESSION_LAYERS} layers", limit=True)
         return res
     ext = os.path.splitext(c.name)[1].lower()
     inner_ext = os.path.splitext(os.path.splitext(c.name)[0])[1].lower() if ext in (".gz", ".bz2", ".xz", ".lzma", ".z") else ext
@@ -2042,7 +2053,7 @@ def _h_compressed(c: _Ctx) -> ArtifactResult:
         res.raise_to(SUSPICIOUS, f"{ck} stream does not decompress ({res.error})")
         return res
     if more:
-        res.raise_to(UNCHECKED, f"decompressed output exceeds {c.budget.max_decompressed} bytes")
+        res.raise_to(UNCHECKED, f"decompressed output exceeds {c.budget.max_decompressed} bytes", limit=True)
         return res
     inner = _dispatch(out, c.name, inner_ext, c.budget, c.extra, c.layers + 1)
     inner.reasons = [f"{ck}: {r}" for r in inner.reasons]
@@ -2476,7 +2487,7 @@ def _legacy_torch_by_handle(f, path: str, head: bytes, max_ops: int, extra_allow
                     break
                 if not ok:
                     res.raise_to(SUSPICIOUS, f"opcode cap {max_ops} reached in the legacy torch streams; "
-                                             f"rest unscanned", pin=True)
+                                             f"rest unscanned", pin=True, limit=True)
                     break
                 done, off = done + 1, stream.tell()
                 continue
@@ -2492,7 +2503,7 @@ def _legacy_torch_by_handle(f, path: str, head: bytes, max_ops: int, extra_allow
              budget.ops, budget.nested_bytes, hits) = snap
             res.__dict__["hits"] = hits
             if len(buf) >= _LEGACY_STREAMS_CAP:
-                res.raise_to(UNCHECKED, f"legacy torch streams exceed {_LEGACY_STREAMS_CAP >> 20} MiB")
+                res.raise_to(UNCHECKED, f"legacy torch streams exceed {_LEGACY_STREAMS_CAP >> 20} MiB", limit=True)
                 break
             read_more()
         # torch.load's own sequence of 5 plain loads (each from the plain reading's previous STOP): partial-aware,
@@ -2505,7 +2516,7 @@ def _legacy_torch_by_handle(f, path: str, head: bytes, max_ops: int, extra_allow
             budget.nested_bytes, res.__dict__["hits"] = nb, hits
             if len(buf) >= _LEGACY_STREAMS_CAP:
                 res.raise_to(UNCHECKED, f"pickle.load reading of the legacy torch streams exceeds "
-                                        f"{_LEGACY_STREAMS_CAP >> 20} MiB")
+                                        f"{_LEGACY_STREAMS_CAP >> 20} MiB", limit=True)
                 break
             read_more()
     except _DeadlineHit:
@@ -2539,7 +2550,8 @@ def _scan_file(path: str, max_bytes: int, max_ops: int, extra_allow: frozenset) 
 
 
 def _scan_handle(f, path: str, *, max_bytes: int = MAX_FILE_BYTES, max_ops: int = MAX_PICKLE_OPS,
-                 extra_allow: frozenset[str] = frozenset(), deadline: float | None = None) -> ArtifactResult:
+                 extra_allow: frozenset[str] = frozenset(), deadline: float | None = None,
+                 max_decompressed: int | None = None, max_member: int | None = None) -> ArtifactResult:
     """scan_file's verdict for an already-open binary file `f` (a regular file; read from offset 0; the cursor is left
     anywhere). For the armor shim, which must load from the very handle it scanned. Same deadline/floor/never-raises
     contract as scan_file; `path` only names the result and picks the extension."""
@@ -2548,7 +2560,7 @@ def _scan_handle(f, path: str, *, max_bytes: int = MAX_FILE_BYTES, max_ops: int 
             _dl_check("not started")
             try:
                 size = os.fstat(f.fileno()).st_size
-                res = _scan_open(f, path, size, max_bytes, max_ops, extra_allow)
+                res = _scan_open(f, path, size, max_bytes, max_ops, extra_allow, max_decompressed, max_member)
             except OSError as e:
                 res = ArtifactResult(path=path, kind="other", error=f"{type(e).__name__}: {e}")
                 res.raise_to(UNCHECKED, f"unreadable ({res.error})")
@@ -2558,7 +2570,8 @@ def _scan_handle(f, path: str, *, max_bytes: int = MAX_FILE_BYTES, max_ops: int 
         return res
 
 
-def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allow: frozenset) -> ArtifactResult:
+def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allow: frozenset,
+               max_decompressed: int | None = None, max_member: int | None = None) -> ArtifactResult:
     """The body of scan_file once the file is open (`size` from stat). Raises OSError for the caller to report."""
     ext = os.path.splitext(path)[1].lower()
     f.seek(0)
@@ -2566,7 +2579,8 @@ def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allo
     if size > min(max_bytes, _ZIP_HANDLE_BYTES) and head[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
         # Big zip: only the central directory and the *.pkl / *.npy members matter. Read those through
         # the file handle under the member caps; never the whole file (models are 100 MiB to GiB).
-        res = _scan_zip(f, path, _Budget(max_ops), extra_allow, 0, MAX_FILE_BYTES)
+        budget = _Budget(max_ops, max_decompressed, max_member)
+        res = _scan_zip(f, path, budget, extra_allow, 0, max(MAX_FILE_BYTES, budget.max_decompressed))
         res.path = path
         res.sha256 = _safe_sha_stream(f)
         return res
@@ -2577,16 +2591,17 @@ def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allo
     if size > max_bytes:
         kind = _sniff(head, ext, None) or "other"
         res = ArtifactResult(path=path, kind=kind)
-        res.raise_to(UNCHECKED, f"file exceeds size limit ({size} > {max_bytes} bytes)")
+        res.raise_to(UNCHECKED, f"file exceeds size limit ({size} > {max_bytes} bytes)", limit=True)
         return res
     data = _read_capped(f, min(max_bytes, size) + 1 - len(head), head)
     f.seek(len(data))
     grew = len(data) > size or bool(f.read(1))   # one more byte than stat said: it grew while we read
     if grew or len(data) > max_bytes:
         res = ArtifactResult(path=path, kind="other")
-        res.raise_to(UNCHECKED, "file grew while reading" if grew else f"file exceeds size limit ({max_bytes} bytes)")
+        res.raise_to(UNCHECKED, "file grew while reading" if grew else f"file exceeds size limit ({max_bytes} bytes)",
+                     limit=not grew)
         return res
-    res = _dispatch(data, path, ext, _Budget(max_ops), extra_allow, 0)
+    res = _dispatch(data, path, ext, _Budget(max_ops, max_decompressed, max_member), extra_allow, 0)
     res.path = path
     res.sha256 = _sha256(data)
     return res
@@ -2594,7 +2609,7 @@ def _scan_open(f, path: str, size: int, max_bytes: int, max_ops: int, extra_allo
 
 def scan_bytes(data: bytes, name: str = "<bytes>", *, deadline: float | None = None, max_bytes: int = MAX_FILE_BYTES,
                max_ops: int = MAX_PICKLE_OPS, extra_allow: frozenset[str] = frozenset(),
-               max_decompressed: int | None = None) -> ArtifactResult:
+               max_decompressed: int | None = None, max_member: int | None = None) -> ArtifactResult:
     """scan_file's verdict for bytes already in memory: the same content + `name` (extension) sniff and the same
     in-memory dispatch (pickle, torch zip, legacy torch, joblib, npy, compressed), the same size rule (over
     `max_bytes` is UNCHECKED unless it is a zip or a legacy torch file, which scan_file reads by handle), the same
@@ -2602,7 +2617,7 @@ def scan_bytes(data: bytes, name: str = "<bytes>", *, deadline: float | None = N
     with _Scope(deadline) as sc:
         try:
             _dl_check("not started")
-            res = _scan_bytes(data, name, max_bytes, max_ops, extra_allow, max_decompressed)
+            res = _scan_bytes(data, name, max_bytes, max_ops, extra_allow, max_decompressed, max_member)
         except _DeadlineHit:
             res = ArtifactResult(path=name, kind="other")
         sc.floor(res)
@@ -2610,7 +2625,7 @@ def scan_bytes(data: bytes, name: str = "<bytes>", *, deadline: float | None = N
 
 
 def _scan_bytes(data, name: str, max_bytes: int, max_ops: int, extra_allow: frozenset,
-                max_decompressed: int | None = None) -> ArtifactResult:
+                max_decompressed: int | None = None, max_member: int | None = None) -> ArtifactResult:
     if not isinstance(data, bytes):
         data = bytes(data)   # bytearray / memoryview: the handlers hash and compare their input
     ext = os.path.splitext(name)[1].lower()
@@ -2620,9 +2635,9 @@ def _scan_bytes(data, name: str, max_bytes: int, max_ops: int, extra_allow: froz
                  (len(data) > _ZIP_HANDLE_BYTES and head[:2] == b"\x80\x02" and _torch_legacy(data[:4096]))
         if not big_ok:
             res = ArtifactResult(path=name, kind=_sniff(head, ext, None) or "other")
-            res.raise_to(UNCHECKED, f"file exceeds size limit ({len(data)} > {max_bytes} bytes)")
+            res.raise_to(UNCHECKED, f"file exceeds size limit ({len(data)} > {max_bytes} bytes)", limit=True)
             return res
-    res = _dispatch(data, name, ext, _Budget(max_ops, max_decompressed), extra_allow, 0)
+    res = _dispatch(data, name, ext, _Budget(max_ops, max_decompressed, max_member), extra_allow, 0)
     res.path = name
     res.sha256 = _sha256(data)
     return res
