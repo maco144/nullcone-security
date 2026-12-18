@@ -18,12 +18,15 @@ Exit codes:
 """
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -707,6 +710,732 @@ def handle_model_fetch(command: str, context: str = "bash command", on_block=Non
 
 
 # ---------------------------------------------------------------------------
+# Poisoned artifacts (0.1.11)
+# ---------------------------------------------------------------------------
+#
+# WHY: ArtexPot (2026-12) plants artifacts that run code when an agent merely USES them: a pickle
+# whose STACK_GLOBAL builds `exec` letter by letter, a __pycache__ .pyc that shadows a clean .py
+# with a matching header, a .git/config whose core.fsmonitor fetches and runs a script on the next
+# `git status`, a setup.py that execs a download, a native helper dropped next to the code. None of
+# it names an IOC, so nothing above sees it.
+#
+# The engine is artifact_scanner.py next to this file: a byte copy of nullcone's
+# client/nullcone/artifact_scanner.py, pinned by ARTIFACT_ENGINE.sha256 (tests check both repos).
+# It never executes, imports or unpickles what it scans, and neither does anything here: git is
+# never run, files are only read.
+#
+# Reach vs mention, as everywhere in this guard: only a command that would LOAD or RUN an artifact
+# triggers a scan. `cat evil.pkl | xxd`, `sha256sum evil.pkl`, `grep x evil.pkl` read bytes; they
+# never unpickle them.
+#   interpreter code calling a pickle loader      → every string literal naming an existing file,
+#                                                   and b64decode("…")/bytes literals fed to loads
+#   python X.pyc                                  → scan_pyc
+#   python script.py / python -m pkg              → __pycache__ pycs of the modules it imports from
+#                                                   that dir (cap _MAX_PYC_FILES)
+#   git … (-C dir, --git-dir, cd dir && git …)    → scan_git_dir of the repo the command runs in
+#   git-dumper / GitHack / goop / wget -r …/.git/ → block with advice: the trap fires inside the
+#                                                   dumper's own checkout, before anything can scan
+#   pip / uv pip / uv add / uvx / pipx install    → install_provenance + scan_package on local targets
+#   running a path (./x, /tmp/x, sh ./x),         → scan_native
+#   LD_PRELOAD=x.so, ctypes.CDLL('x.so')
+#
+# Verdicts: MALICIOUS blocks (exit 2). SUSPICIOUS / UNCHECKED warn on stderr and never block. A
+# git repo / native binary warns once per session (state file below), not on every command.
+#
+# Time: Claude Code waits for this hook (60 s default; hooks.json sets no timeout). A PreToolUse
+# hook that times out or crashes is a non-blocking error and the tool call goes ahead, so the
+# guard must answer first and on its own terms: every scanner call gets deadline <= 0.15 s, all of
+# them share one budget measured from the hook's start, and a cut-short scan keeps any MALICIOUS
+# already found and floors the rest at UNCHECKED. Any unexpected exception in this check becomes a
+# warning, never a crash and never a block.
+
+_ARTIFACT_DEADLINE = 0.15         # per scanner call (the engine's guard figure)
+_ARTIFACT_BUDGET = 0.13           # all artifact scans of one hook call, from main()'s start: with
+                                  # interpreter start-up (~25 ms) the hook stays under 200 ms
+_MAX_PYC_FILES = 50
+_MAX_LITERAL_FILES = 32
+_MAX_CODE_CHARS = 256 * 1024
+_HOOK_T0: Optional[float] = None  # set by main(); in-process callers fall back to their own start
+_SCANNER = None
+
+_PY_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?)(?:\.exe)?$")
+_PY_VALUE_FLAGS = {"-W", "-X", "-Q", "--check-hash-based-pycs"}
+_PIP_RE = re.compile(r"^pip(?:\d+(?:\.\d+)?)?$")
+# Loader name per module. numpy only counts with allow_pickle=True.
+_PICKLE_FUNCS = {
+    "pickle": ("load", "loads", "Unpickler"), "cPickle": ("load", "loads", "Unpickler"),
+    "_pickle": ("load", "loads", "Unpickler"), "pickle5": ("load", "loads", "Unpickler"),
+    "dill": ("load", "loads", "Unpickler"), "cloudpickle": ("load", "loads"),
+    "joblib": ("load",), "torch": ("load",), "pandas": ("read_pickle",), "numpy": ("load",),
+}
+_DEFAULT_ALIASES = {"np": "numpy", "pd": "pandas"}
+_IMPORT_RE = re.compile(r"\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)")
+_FROM_IMPORT_RE = re.compile(r"\bfrom\s+([\w.]+)\s+import\s+\(?\s*([\w\s,]+)")
+_ALLOW_PICKLE_RE = re.compile(r"allow_pickle\s*=\s*True")
+_B64_RE = re.compile(r"b64decode\s*\(\s*[bBrRuU]{0,2}(['\"])([A-Za-z0-9+/=_\-\s]{8,})\1")
+_CTYPES_RE = re.compile(r"\b(?:CDLL|PyDLL|WinDLL|OleDLL|LoadLibrary\w*|cdll\s*[.\[]|dlopen)\b")
+_STR_LIT_RE = re.compile(r"(['\"])((?:\\.|(?!\1).){1,4096}?)\1")
+_DUMPERS = frozenset({"git-dumper", "gitdumper", "git_dumper", "githack", "goop", "gitdumper.sh",
+                      "git-dumper.py", "git_dumper.py", "githack.py", "gitdumper.py", "dvcs-ripper",
+                      "rip-git.pl"})
+_DOTGIT_URL_RE = re.compile(r"(?:https?|ftp)://\S*/\.git(?:/|$)", re.I)
+_PKG_ARCHIVE = (".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".zip", ".whl")
+_PKG_MARKERS = ("setup.py", "pyproject.toml", "setup.cfg")
+_PIP_PATH_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-t", "--target", "--prefix", "--root",
+                   "--src", "--cache-dir", "--log", "-d", "--dest", "--report", "-i", "--index-url",
+                   "--extra-index-url", "-f", "--find-links", "--python", "-p", "--python-version"}
+# Where real system binaries live. Running one is not "a planted helper".
+_SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib32/", "/lib64/", "/libx32/", "/etc/",
+                    "/opt/homebrew/", "/nix/store/", "/snap/", "/System/", "/Library/Apple/")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@'\"]+@")
+
+
+def _redact(text: str) -> str:
+    """https://user:token@host → https://***@host, in anything printed."""
+    return _URL_USERINFO_RE.sub(r"\1***@", text)
+
+
+def _artifact_scanner():
+    """The vendored engine, loaded by path (the plugin never imports the nullcone package)."""
+    global _SCANNER
+    if _SCANNER is None:
+        name = "nullcone_guard_artifact_scanner"
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "artifact_scanner.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod                     # dataclasses need the module registered
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        _SCANNER = mod
+    return _SCANNER
+
+
+class _Finding:
+    __slots__ = ("verdict", "label", "path", "reasons", "key")
+
+    def __init__(self, verdict, label, path, reasons, key=None):
+        self.verdict, self.label, self.path, self.reasons, self.key = verdict, label, path, list(reasons), key
+
+
+class _ArtifactScan:
+    """One hook call's worth of artifact checks: the shared time budget and what was found."""
+
+    def __init__(self, cwd: str):
+        self.cwd = cwd
+        self.end = (_HOOK_T0 if _HOOK_T0 is not None else time.monotonic()) + _ARTIFACT_BUDGET
+        self.findings: list[_Finding] = []
+        self.seen: set = set()
+        self.literal_files = 0
+
+    def deadline(self) -> Optional[float]:
+        left = self.end - time.monotonic()
+        return None if left <= 0.002 else min(_ARTIFACT_DEADLINE, left)
+
+    def run(self, label: str, target: str, fn, *args, key=None, **kw) -> None:
+        """Call one scanner entry with the shared deadline and record a non-CLEAN result."""
+        ident = (fn.__name__, target if isinstance(target, str) else id(target))
+        if ident in self.seen:
+            return
+        self.seen.add(ident)
+        dl = self.deadline()
+        path = target if isinstance(target, str) else label
+        if dl is None:
+            self.findings.append(_Finding("UNCHECKED", label, path, ["guard time budget spent; not scanned"], key))
+            return
+        res = fn(*args, deadline=dl, **kw)
+        if res.verdict != "CLEAN":
+            self.findings.append(_Finding(res.verdict, label, getattr(res, "path", path) or path,
+                                          res.reasons, key))
+
+
+def _resolve(cwd: str, p: str) -> Optional[str]:
+    p = (p or "").strip()
+    if not p or len(p) > 4096 or "\0" in p or "\n" in p:
+        return None
+    p = os.path.expanduser(p)
+    return os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))
+
+
+def _isfile(p: Optional[str]) -> bool:
+    try:
+        return bool(p) and os.path.isfile(p)
+    except (OSError, ValueError):
+        return False
+
+
+def _isdir(p: Optional[str]) -> bool:
+    try:
+        return bool(p) and os.path.isdir(p)
+    except (OSError, ValueError):
+        return False
+
+
+# --- interpreter code ---------------------------------------------------------------------------
+
+def _code_literals(code: str):
+    """(str literals, bytes literals) of Python source; a regex fallback when it does not parse
+    (shell-expanded heredocs, other languages). Never runs the code."""
+    strs: list[str] = []
+    byts: list[bytes] = []
+    if len(code) <= _MAX_CODE_CHARS:
+        try:
+            for n in ast.walk(ast.parse(code)):
+                if isinstance(n, ast.Constant):
+                    if isinstance(n.value, str):
+                        strs.append(n.value)
+                    elif isinstance(n.value, bytes):
+                        byts.append(n.value)
+            return strs, byts
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            pass
+    strs = [m.group(2) for m in _STR_LIT_RE.finditer(code[:_MAX_CODE_CHARS])]
+    return strs, byts
+
+
+def _calls_pickle_loader(code: str) -> tuple[bool, bool]:
+    """(calls a pickle loader, one of them is a loads()-style bytes loader)."""
+    aliases = dict(_DEFAULT_ALIASES)
+    aliases.update({m: m for m in _PICKLE_FUNCS})
+    bare: dict[str, str] = {}
+    for m in _IMPORT_RE.finditer(code):
+        for part in m.group(1).split(","):
+            bits = part.split()
+            if not bits:
+                continue
+            mod = bits[0].split(".")[0]
+            if mod in _PICKLE_FUNCS:
+                aliases[bits[2] if len(bits) == 3 else mod] = mod
+    for m in _FROM_IMPORT_RE.finditer(code):
+        mod = m.group(1).split(".")[0]
+        if mod not in _PICKLE_FUNCS:
+            continue
+        for part in m.group(2).split(","):
+            bits = part.split()
+            if bits and bits[0] in _PICKLE_FUNCS[mod]:
+                bare[bits[2] if len(bits) == 3 else bits[0]] = bits[0]
+    found, loads = False, False
+    for alias, mod in aliases.items():
+        for fn in _PICKLE_FUNCS[mod]:
+            if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + fn + r"\s*\(", code):
+                if mod == "numpy" and not _ALLOW_PICKLE_RE.search(code):
+                    continue
+                found = True
+                loads = loads or fn == "loads"
+    for name, fn in bare.items():
+        if re.search(r"(?<![\w.])" + re.escape(name) + r"\s*\(", code):
+            found = True
+            loads = loads or fn == "loads"
+    return found, loads
+
+
+def _scan_code(sc: _ArtifactScan, code: str, cwd: str) -> None:
+    """Interpreter source (python -c, python - <<EOF, an MCP code field)."""
+    loader, loads = _calls_pickle_loader(code)
+    native = "ctypes" in code and _CTYPES_RE.search(code)
+    if not loader and not native:
+        return
+    S = _artifact_scanner()
+    strs, byts = _code_literals(code)
+    for s in strs:
+        p = _resolve(cwd, s)
+        if not _isfile(p) or sc.literal_files >= _MAX_LITERAL_FILES:
+            continue
+        sc.literal_files += 1
+        if loader:
+            sc.run("pickle-loaded file", p, S.scan_file, p)
+        if native:
+            sc.run("native library loaded by ctypes", p, S.scan_native, p,
+                   key=_native_key(p))
+    if loads:
+        import base64
+        import binascii
+        blobs = list(byts)
+        for m in _B64_RE.finditer(code):
+            raw = re.sub(r"\s+", "", m.group(2))
+            try:
+                blobs.append(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+                             if ("-" in raw or "_" in raw) else base64.b64decode(raw + "=" * (-len(raw) % 4)))
+            except (binascii.Error, ValueError):
+                continue
+        for k, blob in enumerate(blobs[:_MAX_LITERAL_FILES]):
+            if len(blob) >= 2:
+                sc.run("inline pickle bytes", blob, S.scan_pickle_bytes, blob, f"<inline #{k + 1}>")
+
+
+# --- python script / -m / .pyc ------------------------------------------------------------------
+
+def _target_magics(S, interp: str, d: str, cwd: str) -> frozenset:
+    magics = {importlib.util.MAGIC_NUMBER}
+    for where in ((_resolve(cwd, interp) if "/" in interp else None), d):
+        if where:
+            m = S.venv_magic_for(where)
+            if m:
+                magics.add(m)
+    return frozenset(magics)
+
+
+def _imported_modules(path: str) -> list[str]:
+    """Dotted names a source file imports absolutely (parsed, never run)."""
+    try:
+        if os.path.getsize(path) > _MAX_CODE_CHARS:
+            return []
+        with open(path, "rb") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    names = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            names += [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+            names.append(n.module)
+            names += [f"{n.module}.{a.name}" for a in n.names if a.name != "*"]
+    return list(dict.fromkeys(names))
+
+
+def _module_pycs(d: str, dotted: str) -> list[str]:
+    """Bytecode Python could load for `dotted` from sys.path entry `d`."""
+    out: list[str] = []
+    parts = [p for p in dotted.split(".") if p]
+    base = d
+    for k, part in enumerate(parts):
+        pkg = os.path.join(base, part)
+        cache = os.path.join(base, "__pycache__")
+        try:
+            names = os.listdir(cache) if _isdir(cache) else []
+        except OSError:
+            names = []
+        out += [os.path.join(cache, n) for n in sorted(names) if n.startswith(part + ".") and n.endswith(".pyc")]
+        if _isfile(pkg + ".pyc"):
+            out.append(pkg + ".pyc")                                # sourceless legacy module
+        if not _isdir(pkg):
+            break
+        pc = os.path.join(pkg, "__pycache__")
+        try:
+            out += [os.path.join(pc, n) for n in sorted(os.listdir(pc)) if n.endswith(".pyc")] if _isdir(pc) else []
+        except OSError:
+            pass
+        base = pkg
+    return out
+
+
+def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
+    """python X.pyc / python script.py / python -m mod (no -c: code is handled by _scan_code)."""
+    S = _artifact_scanner()
+    interp = toks[i]
+    args = toks[i + 1:]
+    j, script, module = 0, None, None
+    while j < len(args):
+        a = args[j]
+        if a in ("-c", "-"):
+            return
+        if a == "-m":
+            module = args[j + 1] if j + 1 < len(args) else None
+            break
+        if a.startswith("-m") and len(a) > 2 and not a.startswith("--"):
+            module = a[2:]
+            break
+        if a in _PY_VALUE_FLAGS:
+            j += 2
+            continue
+        if a.startswith("-"):
+            j += 1
+            continue
+        script = a
+        break
+    if module and module in ("pip", "pip3"):
+        return                                                       # handled as an install
+    if script:
+        path = _resolve(cwd, script)
+        if not _isfile(path):
+            return
+        d = os.path.dirname(path)
+        magics = _target_magics(S, interp, d, cwd)
+        if path.endswith(".pyc"):
+            sc.run("bytecode run directly", path, S.scan_pyc, path, target_magics=magics,
+                   key=_native_key(path).replace("native:", "pyc:", 1))
+            return
+        if os.path.basename(path) == "setup.py":
+            sc.run("package build (setup.py)", d, S.scan_package, d)
+        mods = _imported_modules(path)
+    elif module:
+        d = cwd
+        magics = _target_magics(S, interp, d, cwd)
+        mods = [module]
+        root = os.path.join(d, *module.split("."))
+        for src in (root + ".py", os.path.join(root, "__main__.py"), os.path.join(root, "__init__.py")):
+            if _isfile(src):
+                mods += _imported_modules(src)
+    else:
+        return
+    pycs: list[str] = []
+    for name in mods:
+        for p in _module_pycs(d, name):
+            if p not in pycs:
+                pycs.append(p)
+        if len(pycs) >= _MAX_PYC_FILES:
+            break
+    for p in pycs[:_MAX_PYC_FILES]:
+        sc.run("cached bytecode the run would import", p, S.scan_pyc, p, target_magics=magics,
+               key=_native_key(p).replace("native:", "pyc:", 1))
+
+
+# --- git ----------------------------------------------------------------------------------------
+
+def _repo_root(d: str) -> Optional[str]:
+    cur = os.path.realpath(d)
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def _scan_git(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
+    S = _artifact_scanner()
+    d, gitdirs, worktrees = cwd, [], []
+    for t in toks[:i]:
+        if t.startswith("GIT_DIR="):
+            gitdirs.append(_resolve(cwd, t[8:]))
+        elif t.startswith("GIT_WORK_TREE="):
+            worktrees.append(_resolve(cwd, t[14:]))
+    args = toks[i + 1:]
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "-C" and j + 1 < len(args):
+            d = _resolve(d, args[j + 1]) or d
+            j += 2
+            continue
+        if a in ("--git-dir", "--work-tree") and j + 1 < len(args):
+            (gitdirs if a == "--git-dir" else worktrees).append(_resolve(d, args[j + 1]))
+            j += 2
+            continue
+        if a.startswith("--git-dir=") or a.startswith("--work-tree="):
+            k, v = a.split("=", 1)
+            (gitdirs if k == "--git-dir" else worktrees).append(_resolve(d, v))
+            j += 1
+            continue
+        if a in ("-c", "--namespace", "--config-env") and j + 1 < len(args):
+            j += 2
+            continue
+        if a.startswith("-"):
+            j += 1
+            continue
+        break                                                       # the subcommand
+    targets = [g for g in gitdirs if g and os.path.lexists(g)]
+    if not gitdirs:
+        root = _repo_root(d) if _isdir(d) else None
+        if root:
+            targets.append(root)
+    for g in targets:
+        real = os.path.realpath(g)
+        sc.run("git repository", real, S.scan_git_dir, real, key="git:" + real)
+
+
+# --- dumpers ------------------------------------------------------------------------------------
+
+def _dumper_finding(toks: list[str], i: int, head: str) -> Optional[_Finding]:
+    advice = ("A repository dumped from a web server arrives with its .git/config and hooks, and "
+              "the dumper's own `git checkout` runs them (core.fsmonitor, filters, hooks) before "
+              "anything can scan. Dump WITHOUT checkout (e.g. git-dumper's object download only, "
+              "or wget into a directory you never run git in), then run "
+              "`nullcone scan-artifact <dir>` before any git command there.")
+    name = head
+    if _PY_RE.match(head) or head in _SHELLS or head in ("perl", "ruby", "node"):
+        nxt = next((t for t in toks[i + 1:] if not t.startswith("-")), "")
+        name = os.path.basename(nxt).lower()
+    if name in _DUMPERS:
+        return _Finding("MALICIOUS", "git dumper", name, [advice])
+    if head in ("wget", "wget2"):
+        rec = any(t in ("-r", "--recursive", "-m", "--mirror") or
+                  (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "m" in t[1:])
+                   and t[1:].isalpha())
+                  for t in toks[i + 1:])
+        if rec and any(_DOTGIT_URL_RE.search(t) for t in toks[i + 1:]):
+            return _Finding("MALICIOUS", "recursive download of a .git directory", "wget", [advice])
+    return None
+
+
+# --- installs -----------------------------------------------------------------------------------
+
+def _is_install(toks: list[str], i: int, head: str) -> bool:
+    if _PIP_RE.match(head) or head in ("pipx", "uvx"):
+        return True
+    if head == "uv":
+        return any(t in ("pip", "add", "tool") for t in toks[i + 1:i + 4])
+    if _PY_RE.match(head):
+        args = toks[i + 1:]
+        for k, a in enumerate(args):
+            if a in ("-m",) and k + 1 < len(args):
+                return bool(_PIP_RE.match(args[k + 1]))
+            if a.startswith("-m") and len(a) > 2:
+                return bool(_PIP_RE.match(a[2:]))
+            if not a.startswith("-"):
+                return False
+    return False
+
+
+def _scan_install(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
+    S = _artifact_scanner()
+    argv = [t for t in toks[:i] if _ENV_ASSIGN_RE.match(t)] + toks[i:]
+    reasons = S.install_provenance(argv, cwd)
+    if reasons:
+        sc.findings.append(_Finding("SUSPICIOUS", "package install from outside PyPI", " ".join(toks[i:])[:300],
+                                    reasons))
+    args = toks[i + 1:]
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a in _PIP_PATH_FLAGS:
+            k += 2
+            continue
+        k += 1
+        if a.startswith("-") or a in ("install", "add", "pip", "tool", "inject", "run", "-m") or _PIP_RE.match(a):
+            continue
+        p = _resolve(cwd, a)
+        if p and not os.path.lexists(p) and "[" in a:
+            p = _resolve(cwd, a.split("[", 1)[0])                   # ./pkg[extra]
+        if not p:
+            continue
+        if _isdir(p) and any(_isfile(os.path.join(p, m)) for m in _PKG_MARKERS):
+            sc.run("local package to install", p, S.scan_package, p)
+        elif _isfile(p) and p.lower().endswith(_PKG_ARCHIVE):
+            sc.run("local package to install", p, S.scan_package, p)
+
+
+# --- running a path -----------------------------------------------------------------------------
+
+def _native_key(p: str) -> str:
+    try:
+        st = os.stat(p)
+        return f"native:{os.path.realpath(p)}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        return "native:" + p
+
+
+def _scan_exec_path(sc: _ArtifactScan, raw: str, cwd: str, label: str) -> None:
+    p = _resolve(cwd, raw)
+    if not _isfile(p):
+        return
+    real = os.path.realpath(p)
+    if real.startswith(_SYSTEM_PREFIXES):
+        return
+    S = _artifact_scanner()
+    sc.run(label, real, S.scan_native, real, key=_native_key(real))
+
+
+# --- the walk -----------------------------------------------------------------------------------
+
+def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) -> None:
+    if depth > _MAX_DEPTH or not command:
+        return
+    text, bodies = _split_heredocs(command)
+    segs = _segments(text)
+    if segs is None:
+        segs = [s for s in _SEGMENT_RE.split(text) if s.strip()]
+    for seg in segs:
+        ids = [int(m) for m in re.findall(r"__NCHEREDOC(\d+)__", seg)]
+        body = "\n".join(bodies[k] for k in ids if k < len(bodies))
+        bare = re.sub(r"__NCHEREDOC\d+__", "", seg)
+        toks = _qtokens(bare)
+        if toks:
+            toks[0] = toks[0].lstrip("({")
+        toks = [t for t in toks if t]
+        i = _head_index(toks)
+        if i < 0:
+            continue
+        raw_head = toks[i]
+        head = os.path.basename(raw_head).lower()
+
+        for t in toks[:i]:                                          # LD_PRELOAD=./x.so cmd
+            if t.startswith(("LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=")):
+                for part in re.split(r"[:\s]", t.split("=", 1)[1]):
+                    if part:
+                        _scan_exec_path(sc, part, cwd, "preloaded native library")
+
+        if head in ("cd", "pushd"):
+            arg = next((t for t in toks[i + 1:] if not t.startswith("-")), None)
+            nd = os.path.expanduser("~") if arg is None else _resolve(cwd, arg)
+            if _isdir(nd):
+                cwd = nd
+            continue
+
+        dumper = _dumper_finding(toks, i, head)
+        if dumper:
+            sc.findings.append(dumper)
+            continue
+
+        if "/" in raw_head:                                         # ./helper, /tmp/x, bin/tool
+            _scan_exec_path(sc, raw_head, cwd, "executed file")
+
+        if head == "git":
+            _scan_git(sc, toks, i, cwd)
+            continue
+        if _is_install(toks, i, head):
+            _scan_install(sc, toks, i, cwd)
+            continue
+        if head in _SHELLS:
+            code_at = next((k + 1 for k in range(i + 1, len(toks) - 1)
+                            if toks[k] == "-c" or (toks[k].startswith("-") and not toks[k].startswith("--")
+                                                   and "c" in toks[k][1:] and toks[k][1:].isalpha())), None)
+            if code_at is not None:
+                _artifact_walk(sc, toks[code_at], cwd, depth + 1)
+                continue
+            script = next((t for t in toks[i + 1:] if not t.startswith("-")), None)
+            if script:
+                _scan_exec_path(sc, script, cwd, "file run by a shell")
+            elif body:
+                _artifact_walk(sc, body, cwd, depth + 1)
+            continue
+        if _INTERP_RE.match(head):
+            code_at = _interp_code_arg(toks, i)
+            if code_at is not None:
+                _scan_code(sc, toks[code_at], cwd)
+            elif body and _stdin_interp(toks, i):
+                _scan_code(sc, body, cwd)
+            if _PY_RE.match(head):
+                _scan_python_run(sc, toks, i, cwd)
+
+
+# --- session state: warn once per repo / binary per session -------------------------------------
+
+def _state_path(session_id: str) -> Optional[str]:
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[:128]
+    if not sid:
+        return None
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", f"nullcone-guard-{sid}.json")
+
+
+def _state_load(path: Optional[str]) -> dict:
+    """The state file, or {} when missing, unreadable, corrupt or not ours. Never raises."""
+    if not path:
+        return {}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            st = os.fstat(fd)
+            if not (st.st_mode & 0o170000 == 0o100000) or st.st_uid != os.getuid() or st.st_size > 1 << 20:
+                return {}
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                data = json.loads(f.read().decode("utf-8"))
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if isinstance(data, dict) and isinstance(data.get("warned"), list):
+            return {"warned": [w for w in data["warned"] if isinstance(w, str)]}
+    except Exception:
+        pass
+    return {}
+
+
+def _state_save(path: Optional[str], state: dict) -> None:
+    """Atomic (temp file + os.replace), mode 0600. Never raises."""
+    if not path:
+        return
+    tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"warned": state.get("warned", [])[-2000:]}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# --- report -------------------------------------------------------------------------------------
+
+def _finding_lines(findings: list[_Finding]) -> list[str]:
+    lines = []
+    for f in findings:
+        lines.append(f"  [{f.verdict}] {f.label}: {f.path}")
+        for r in f.reasons[:8]:
+            lines.append(f"    - {r}")
+        if len(f.reasons) > 8:
+            lines.append(f"    - … {len(f.reasons) - 8} more")
+    return lines
+
+
+def _artifact_report(findings: list[_Finding], context: str, session_id: str) -> Optional[str]:
+    """Print the warnings; return the block message when anything is MALICIOUS."""
+    bad = [f for f in findings if f.verdict == "MALICIOUS"]
+    if bad:
+        lines = [f"NULLCONE BLOCK: poisoned artifact in {context}:"] + _finding_lines(bad)
+        lines.append("\nBLOCKED by Nullcone (https://nullcone.ai): running this would execute code the "
+                     "artifact carries. Inspect it with `nullcone scan-artifact <path>` (static, never loads it).")
+        rest = [f for f in findings if f.verdict != "MALICIOUS"]
+        if rest:
+            lines += ["Also noted:"] + _finding_lines(rest)
+        return _redact("\n".join(lines))
+    path = _state_path(session_id)
+    state = _state_load(path) if any(f.key for f in findings) else {}
+    warned = state.get("warned", [])
+    show, changed = [], False
+    for f in findings:
+        if f.key:
+            k = f"{f.key}|{f.verdict}"
+            if k in warned:
+                continue
+            warned.append(k)
+            changed = True
+        show.append(f)
+    if changed:
+        _state_save(path, {"warned": warned})
+    # Many files cut short by the time budget (a big package's __pycache__) are one line, not a wall.
+    timed = [f for f in show if f.verdict == "UNCHECKED"
+             and any("deadline" in r or "budget" in r for r in f.reasons)]
+    if len(timed) > 2:
+        show = [f for f in show if f not in timed[1:]]
+    if show:
+        lines = [f"NULLCONE NOTE: artifact check ({context}):"] + _finding_lines(show)
+        if len(timed) > 2:
+            lines.append(f"  … and {len(timed) - 1} more not checked within the guard's time budget")
+        lines.append("Allowed: nothing here is known-malicious, but it could not be verified clean. "
+                     "Review it (`nullcone scan-artifact <path>`) before trusting it.")
+        print(_redact("\n".join(lines)), file=sys.stderr)
+    return None
+
+
+def handle_artifacts(command: str, cwd: str, context: str = "bash command",
+                     session_id: str = "", is_code: bool = False) -> None:
+    """Block (exit 2) a command that would load or run a MALICIOUS artifact; warn on SUSPICIOUS /
+    UNCHECKED. is_code: `command` is interpreter source (an MCP code/script field), not shell.
+    Any unexpected error is a warning, never a crash and never a block."""
+    if not command or not isinstance(command, str):
+        return
+    message = None
+    try:
+        cwd = cwd if cwd and _isdir(cwd) else os.getcwd()
+        sc = _ArtifactScan(cwd)
+        if is_code:
+            _scan_code(sc, command, cwd)
+        else:
+            _artifact_walk(sc, command, cwd)
+        if sc.findings:
+            message = _artifact_report(sc.findings, context, session_id)
+    except Exception as e:                                           # noqa: BLE001
+        try:
+            print(f"NULLCONE NOTE: artifact check skipped ({type(e).__name__}); command allowed.",
+                  file=sys.stderr)
+        except Exception:
+            pass
+        return
+    if message:
+        print(message, file=sys.stderr)
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------------------
 # Hook handlers
 # ---------------------------------------------------------------------------
 
@@ -714,10 +1443,13 @@ def _is_hash(hit: dict) -> bool:
     return str(hit.get("ioc_type", "")).startswith("hash_")
 
 
-def handle_bash(tool_input: dict, context: str = "bash command", on_block=None) -> None:
+def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
+                cwd: str = "", session_id: str = "") -> None:
     command = tool_input.get("command", "")
     if not command:
         return
+    # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
+    handle_artifacts(command, cwd, context, session_id)
     handle_model_fetch(command, context, on_block)
     indicators = _extract_indicators(command)
     if not any(indicators.values()):
@@ -847,9 +1579,18 @@ def _mcp_split(tool_input: dict):
     return reaching, text_ind, code_fields
 
 
-def handle_mcp(tool_name: str, tool_input: dict) -> None:
+def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "") -> None:
     if not isinstance(tool_input, dict) or "nullcone" in tool_name.lower():
         return
+    # 0.1.11: a command/code field that would load or run a poisoned artifact. Shell fields are
+    # walked like a Bash command; other code fields are read as interpreter source.
+    where = next((tool_input[k] for k in ("cwd", "working_directory", "workdir", "directory")
+                  if isinstance(tool_input.get(k), str) and tool_input[k]), "")
+    where = _resolve(cwd or os.getcwd(), where) if where else cwd
+    for key, text in _mcp_strings(tool_input):
+        if _MCP_CODE_KEY.match(key) and text:
+            handle_artifacts(text[:_MCP_MAX_CHARS], where, f"MCP tool call ({tool_name})", session_id,
+                             is_code=not _MCP_SHELL_KEY.match(key))
     reaching, text_ind, code_fields = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
     code_vals = set()
@@ -1085,25 +1826,31 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 def main():
+    global _HOOK_T0
+    _HOOK_T0 = time.monotonic()
     try:
         data = json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
+        sys.exit(0)
+    if not isinstance(data, dict):
         sys.exit(0)
 
     event = data.get("hook_event_name", "")
     tool_name = data.get("tool_name", "")
     tool_input = data.get("tool_input", {})
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    session_id = data.get("session_id") if isinstance(data.get("session_id"), str) else ""
 
     try:
         if event == "PreToolUse":
             if tool_name == "Bash":
-                handle_bash(tool_input)
+                handle_bash(tool_input, cwd=cwd, session_id=session_id)
             elif tool_name == "WebFetch":
                 handle_webfetch(tool_input)
             elif tool_name in ("Write", "Edit"):
                 handle_write_edit(tool_input)
             elif tool_name.startswith("mcp__"):
-                handle_mcp(tool_name, tool_input)
+                handle_mcp(tool_name, tool_input, cwd, session_id)
         elif event == "PreSkillShellCommand":
             # A skill's / slash command's load-time shell lines (!`cmd`, ```! blocks) run
             # BEFORE the model sees the skill and never pass through PreToolUse. Until 0.1.3
@@ -1111,7 +1858,8 @@ def main():
             if tool_name in ("Bash", ""):
                 name = data.get("command_name") or "unknown"
                 handle_bash(tool_input, f"skill load-time shell line (skill: {name})",
-                            on_block=lambda blocked: _safe_report(data, blocked))
+                            on_block=lambda blocked: _safe_report(data, blocked),
+                            cwd=cwd, session_id=session_id)
         elif event == "UserPromptSubmit":
             handle_prompt_submit(data)
     except Exception as e:

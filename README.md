@@ -25,6 +25,7 @@ Every Claude Code session is now protected:
 |---|---|---|
 | **Bash commands** | Extracts IPs, domains, URLs, hashes — blocks known threats | 0ms clean, ~400ms lookup |
 | **Skill load-time shell** | Same check on a skill's `!`-lines, which run before the model sees the skill and skip every PreToolUse hook (Claude Code 2.1.332+) | 0ms clean, ~400ms lookup |
+| **Poisoned artifacts** | Before a command loads or runs one, scans it locally: pickles fed to `pickle`/`torch`/`joblib` loaders, shadowed `.pyc`, a repo's `.git` config + hooks before any `git`, local packages before `pip install`, native helpers. Blocks on MALICIOUS, warns otherwise; repo dumpers blocked with advice | <150ms, local only |
 | **WebFetch** | Checks every URL before fetching | ~400ms |
 | **File writes** | Scans for prompt injection patterns + malicious IOCs | 0ms pattern, ~400ms IOC |
 | **Your prompts** | Detects injection attempts, enriches with threat context | 0ms–400ms |
@@ -122,6 +123,7 @@ Every developer who installs this plugin is a sensor. Every blocked threat is si
 .mcp.json                     — MCP server config (auto-starts)
 hooks/hooks.json              — PreToolUse + PreSkillShellCommand + UserPromptSubmit hooks
 scripts/nullcone-guard.py     — security guard (stdlib only, zero deps)
+scripts/artifact_scanner.py   — vendored Nullcone artifact engine (byte copy, pinned by ARTIFACT_ENGINE.sha256)
 scripts/mcp-server.py         — MCP server (needs: pip install mcp)
 skills/                       — threat-brief, analyze-ioc, triage-alert
 agents/security-analyst.md    — security analyst subagent
