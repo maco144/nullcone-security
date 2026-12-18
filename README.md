@@ -25,10 +25,17 @@ Every Claude Code session is now protected:
 |---|---|---|
 | **Bash commands** | Extracts IPs, domains, URLs, hashes — blocks known threats | 0ms clean, ~400ms lookup |
 | **Skill load-time shell** | Same check on a skill's `!`-lines, which run before the model sees the skill and skip every PreToolUse hook (Claude Code 2.1.332+) | 0ms clean, ~400ms lookup |
-| **Poisoned artifacts** | Before a command loads or runs one, scans it locally: pickles fed to `pickle`/`torch`/`joblib` loaders, shadowed `.pyc`, a repo's `.git` config + hooks before any `git`, local packages before `pip install`, native helpers. Blocks on MALICIOUS, warns otherwise; repo dumpers blocked with advice | <150ms, local only |
+| **Poisoned artifacts** | Before a command loads or runs one, scans it locally: pickles fed to `pickle`/`torch`/`joblib` loaders, shadowed `.pyc`, a repo's `.git` config + hooks before any `git`, local packages before `pip install`, native helpers. Blocks on MALICIOUS, warns otherwise; repo dumpers blocked with advice | local only; p95 ~120ms on typical commands, up to ~1s (hard ceiling) on adversarially large input |
 | **WebFetch** | Checks every URL before fetching | ~400ms |
 | **File writes** | Scans for prompt injection patterns + malicious IOCs | 0ms pattern, ~400ms IOC |
 | **Your prompts** | Detects injection attempts, enriches with threat context | 0ms–400ms |
+
+**Artifact checks: what they do not cover (0.1.11).** The guard only sees the command line, so these get through:
+- the pickle module reached indirectly (`__import__('pickle')`, `getattr`, a loader passed around as a value);
+- paths built at runtime (f-strings, `os.path.join(var, …)`, paths read from config);
+- scripts that load pickles internally (`python train.py` that calls `torch.load` itself: only its imported `.pyc` files are checked, not what it loads);
+- repo dumpers recognised by name only (`git-dumper`, `GitHack`, `goop`, `wget -r …/.git/`). A renamed dumper is caught at the next `git` command in the dump, unless its own checkout already ran the trap.
+- A cached `.pyc` whose sibling source is over ~45 KB is reported UNCHECKED, never compared: it cannot be parsed within the guard's deadline. Use `nullcone scan-artifact` or the armor shim for those.
 
 **Optional: share blocked skills (`export NULLCONE_TELEMETRY=1`, off by default).** When a skill's load-time line reaches a known indicator, the guard submits the skill file's hash as an IOC so other agents see it. It sends only the SHA-256 of the skill file and the already-public indicator it reached, never the skill's name, path, content or command line. Reports land unverified and cannot block anyone until independent feeds corroborate them.
 
