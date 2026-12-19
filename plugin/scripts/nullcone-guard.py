@@ -59,9 +59,50 @@ _BLOCK_TIERS = frozenset(
 # ---------------------------------------------------------------------------
 
 
+# WHY hashes only (0.1.15): the value used to go out as ?value=. A URL took its user:password@ and
+# query string with it, a password like "pass.word" matched as a domain, and a 64-hex API key as a
+# SHA-256. All of it landed in the server's access log. Now only sha256("type:value") leaves, the
+# key the corpus already indexes rows by, so a listed value matches and an unlisted one says nothing
+# readable. A hash does not hide a value somebody can guess; credentials are dropped, not hashed.
+#
+# The userinfo class leaves out / ? # \ and every character a shell splits or expands on. With
+# them, "http://evil.example;:a@b.example" would read as credentials and hide evil.example.
+# Anchored on "://" so megabytes of text stay linear: matching the scheme first was quadratic.
+_USERINFO_RE = re.compile(r"(?<=://)[^/\s?#\\'\"<>&;|`()$,{}]*@")
+
+
+def _strip_userinfo(text: str) -> str:
+    """https://user:token@host/x → https://host/x, for every URL in the text."""
+    return _USERINFO_RE.sub("", text)
+
+
+def _value_hash(kind: str, value: str) -> str:
+    """value_hash exactly as the corpus computes it."""
+    return hashlib.sha256(f"{kind}:{value.strip().lower()}".encode()).hexdigest()
+
+
+def _kind(value: str) -> str:
+    if "://" in value:
+        return "url"
+    if _RE_SHA256.fullmatch(value):
+        return "hash_sha256"
+    return "ip" if _RE_IPV4.fullmatch(value) else "domain"
+
+
 def _lookup(value: str) -> Optional[dict]:
-    """Look up an IOC value via the Nullcone public API."""
-    return _query("value", value.strip())
+    """Look up a value by its hash. The hit keeps two spellings: "value" as the command wrote it,
+    which the reach checks search for, and "listed", the public row, which is safe to print."""
+    value = value.strip()
+    bare = _strip_userinfo(value)
+    hit = _query("hash", _value_hash(_kind(bare), bare))
+    if hit:
+        hit["listed"], hit["value"] = hit["value"], value
+    return hit
+
+
+def _shown(hit: dict) -> str:
+    """The value to print or report: never the command's own spelling, which can hold secrets."""
+    return hit.get("listed") or _redact(hit["value"])
 
 
 def _query(param: str, value: str) -> Optional[dict]:
@@ -223,7 +264,7 @@ def _extract_indicators(text: str) -> dict[str, set[str]]:
     names = text
     for link in sorted(_hosted_links(text), key=len, reverse=True):
         names = names.replace(link, " ")
-    for domain in _RE_DOMAIN.findall(names):
+    for domain in _RE_DOMAIN.findall(_strip_userinfo(names)):
         d = domain.lower()
         if d not in _SAFE_DOMAINS and not any(d.endswith(ext) for ext in _FILE_EXTENSIONS):
             ind["domain"].add(d)
@@ -479,8 +520,7 @@ def _check_hosted(links) -> list[dict]:
     if not forms:
         return []
     from concurrent.futures import ThreadPoolExecutor
-    # value_hash as the corpus computes it: sha256("type:value"), lowercased.
-    hashes = [hashlib.sha256(f"url:{f.lower()}".encode()).hexdigest() for f in forms]
+    hashes = [_value_hash("url", f) for f in forms]
     with ThreadPoolExecutor(8) as pool:
         return [h for h in pool.map(lambda digest: _query("hash", digest), hashes) if h]
 
@@ -2185,7 +2225,7 @@ def handle_write_edit(tool_input: dict) -> None:
     if hits:
         lines = ["NULLCONE WARNING: Known-malicious indicators in content being written:"]
         for h in hits:
-            lines.append(f"  - {h['value']} (severity={h['severity']}, family={h['family']}, "
+            lines.append(f"  - {_shown(h)} (severity={h['severity']}, family={h['family']}, "
                          f"confidence={h['confidence_tier']})")
         lines.append("Proceeding — verify this is intentional (IOC docs, not live config).")
         print("\n".join(lines), file=sys.stderr)
@@ -2336,7 +2376,7 @@ def handle_prompt_submit(data: dict) -> None:
     if hits:
         parts = ["[NULLCONE INTEL] Indicators in this prompt matched the threat database:"]
         for h in hits:
-            parts.append(f"  {h['value']} — severity {h['severity']}/10, family: {h['family']}, "
+            parts.append(f"  {_shown(h)} — severity {h['severity']}/10, family: {h['family']}, "
                          f"confidence: {h['confidence_tier']}, tags: {h['tags']}")
         parts.append("Use this context when responding.")
         print(json.dumps({"additionalContext": "\n".join(parts)}))
@@ -2349,7 +2389,7 @@ def _warn_mentions(hits: list[dict]) -> None:
     lines = ["NULLCONE NOTE: known-malicious indicator(s) named by this command:"]
     for h in hits:
         lines.append(
-            f"  {h['value']} — {h['ioc_type']}, severity {h['severity']}/10, "
+            f"  {_shown(h)} — {h['ioc_type']}, severity {h['severity']}/10, "
             f"family {h['family']}"
         )
     lines.append(
@@ -2366,7 +2406,7 @@ def _warn_unverified(hits: list[dict]) -> None:
     lines = ["NULLCONE NOTE: this command reaches indicator(s) listed only by unverified sources:"]
     for h in hits:
         lines.append(
-            f"  {h['value']} — {h['ioc_type']}, severity {h['severity']}/10, "
+            f"  {_shown(h)} — {h['ioc_type']}, severity {h['severity']}/10, "
             f"confidence {h['confidence_score']} ({h['confidence_tier']}), tags {', '.join(h['tags']) or 'none'}"
         )
     lines.append(
@@ -2383,7 +2423,7 @@ def _block(hits: list[dict], context: str, note: str = "") -> None:
     for h in hits:
         label = sev_labels.get(h["severity"], "HIGH")
         lines.append(
-            f"  [{label}] {h['value']}\n"
+            f"  [{label}] {_shown(h)}\n"
             f"    Type: {h['ioc_type']} | Family: {h['family']}\n"
             f"    Severity: {h['severity']}/10 | Confidence: {h['confidence_score']} ({h['confidence_tier']})\n"
             f"    Tags: {', '.join(h['tags']) if h['tags'] else 'none'}"
@@ -2475,7 +2515,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
                 return f"Already reported to Nullcone as skill-file sha256:{digest[:16]}."
     except OSError:
         pass
-    reached = sorted({f"{h['value']} ({h['ioc_type']}, {h['family']})" for h in blocked})
+    reached = sorted({f"{_shown(h)} ({h['ioc_type']}, {h['family']})" for h in blocked})
     body = {
         # hash_sha256, not skill: the API's SKILL type takes provider:name / host/path,
         # and clawhub files a skill FILE's SHA-256 as a hash IOC. Same type + value means
