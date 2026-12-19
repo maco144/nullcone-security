@@ -20,6 +20,7 @@ Exit codes:
 from __future__ import annotations
 
 import ast
+import glob
 import hashlib
 import importlib.util
 import json
@@ -2434,12 +2435,38 @@ def _read_project_file(inst: _Install, path: str) -> Optional[str]:
 
 _PNPM_PKG_RE = re.compile(r"(?m)^  ['\"]?/?((?:@[^@/\s'\"]+/)?[^@/\s'\"(]+)[@/](\d[^\s:'\"(]*)[^\n]*:")
 _YARN_PKG_RE = re.compile(r"(?m)^\"?((?:@[^@/\s\"]+/)?[^@\s\",]+)@([^\n]*):\n  version:? \"?([^\s\"]+)")
+# bun.lock is JSON with trailing commas, one package a line: "key": ["name@1.2.3", …]. A git, path or
+# workspace entry has no digit after the @.
+_BUN_PKG_RE = re.compile(r"(?m)^\s+\"[^\"\n]+\":\s*\[\s*\"((?:@[^@/\"\n]+/)?[^@/\"\n]+)@(\d[^\"\n]*)\"")
+
+
+def _toml_field(table: str, key: str) -> Optional[str]:
+    m = re.search(rf"(?m)^{key}\s*=\s*[\"']([^\"'\n]+)[\"']", table)
+    return m.group(1) if m else None
+
+
+def _py_lock_packages(text: str):
+    """(package, version) for every index package in a uv.lock or poetry.lock. Read with patterns:
+    Python has no TOML reader before 3.11."""
+    for block in re.split(r"(?m)^\[\[package\]\]\s*$", text)[1:]:
+        table, _, rest = block.partition("\n[")
+        # uv: source = { git = "…" }; poetry: [package.source] type = "git". Not from an index.
+        if re.search(r"(?m)^source\s*=\s*\{\s*(?:git|url|path|directory|editable|virtual)\b", table):
+            continue
+        source = re.search(r"(?m)^\[package\.source\]\s*$([^\[]*)", "[" + rest)
+        if source and _toml_field(source.group(1), "type") in ("git", "url", "file", "directory"):
+            continue
+        name, version = _toml_field(table, "name"), _toml_field(table, "version")
+        if name and version:
+            yield name, version
 
 
 def _lock_packages(text: str, name: str):
-    """(package, version) for every registry package in an npm, pnpm or yarn lockfile."""
+    """(package, version) for every registry package in an npm, pnpm, yarn or bun lockfile."""
     if name == "pnpm-lock.yaml":
         yield from _PNPM_PKG_RE.findall(text)
+    elif name == "bun.lock":
+        yield from _BUN_PKG_RE.findall(text)
     elif name == "yarn.lock":
         for pkg, desc, ver in _YARN_PKG_RE.findall(text):
             alias = re.match(r"npm:((?:@[^@/\s\"]+/)?[^@/\s\",]+)@", desc)
@@ -2460,11 +2487,21 @@ def _lock_packages(text: str, name: str):
                     stack.append(p.get("dependencies"))
 
 
-_LOCKS = {"pnpm": ("pnpm-lock.yaml",), "yarn": ("yarn.lock",), "bun": ("yarn.lock",),
+_LOCKS = {"pnpm": ("pnpm-lock.yaml",), "yarn": ("yarn.lock",), "bun": ("bun.lock", "bun.lockb", "yarn.lock"),
           "npm": ("npm-shrinkwrap.json", "package-lock.json")}
 
 
-def _add_npm_project(inst: _Install, cwd: str, manager: str) -> None:
+_NPM_UPGRADE = frozenset({"update", "up", "upgrade", "udpate"})
+
+
+def _replaced(named: _Install) -> set:
+    """Names the command itself moves to a given version or tag. Their old lockfile entry goes away:
+    blocking on it would stop `npm install chalk@5.6.2`, the fix for a locked 5.6.1."""
+    return {name for (provider, name), specs in named.wanted.items()
+            if any(s and (_exact_version(provider, s) or re.fullmatch(r"[A-Za-z][\w-]*", s)) for s in specs)}
+
+
+def _add_npm_project(inst: _Install, cwd: str, manager: str, replaced=frozenset(), upgrade: bool = False) -> None:
     """The dependencies an install in cwd would bring in: the lockfile, plus package.json."""
     d = os.path.abspath(cwd)
     for _ in range(12):
@@ -2484,14 +2521,20 @@ def _add_npm_project(inst: _Install, cwd: str, manager: str) -> None:
         root = os.path.dirname(root)
         if not _isfile(os.path.join(root, "package.json")) and depth > 2:
             break
-    locked = set()
-    if lock:
+    locked: dict[str, set] = {}
+    if lock and lock.endswith(".lockb"):                                # bun's old binary format
+        inst.unread.append(lock)
+    elif lock:
         text = _read_project_file(inst, lock)
         try:
             for pkg, ver in _lock_packages(text or "", os.path.basename(lock)) if text else ():
                 if ver and _NPM_NAME_RE.fullmatch(pkg) and _exact_version("npm", ver):
-                    inst.add("npm", pkg, ver, os.path.basename(lock))
-                    locked.add(pkg)
+                    locked.setdefault(pkg, set()).add(ver)
+            for pkg, vers in locked.items():
+                if pkg in replaced and len(vers) == 1:
+                    continue                                            # with two, one is another package's own
+                for ver in vers:
+                    inst.add("npm", pkg, None if upgrade else ver, os.path.basename(lock))
         except (ValueError, AttributeError, TypeError, RecursionError):
             inst.unread.append(lock)
     text = _read_project_file(inst, os.path.join(d, "package.json"))
@@ -2499,7 +2542,7 @@ def _add_npm_project(inst: _Install, cwd: str, manager: str) -> None:
         data = json.loads(text) if text else {}
         for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
             for pkg, spec in (data.get(group) or {}).items():
-                if pkg not in locked and isinstance(spec, str):
+                if pkg not in locked and pkg not in replaced and isinstance(spec, str):
                     inst.npm(f"{pkg}@{spec}" if spec.strip() else pkg, "package.json")
     except (ValueError, AttributeError, TypeError, RecursionError):
         inst.unread.append(os.path.join(d, "package.json"))
@@ -2573,16 +2616,18 @@ def _npm_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: boo
                 name = f"create-{tail}" if tail else "create"
                 inst.npm((f"{scope}/" if scope else "") + name + (ver or ""), "")
         return
+    named = _Install()
     if sub in _NPM_ADD:
         for pkg in rest:
             inst.npm(pkg, "")
+            named.npm(pkg, "")
     elif sub not in _NPM_PROJECT and not (mgr == "yarn" and not sub):
         return
     if local and not everywhere:
         where = next((v for f, v in flags if f in _NPM_DIR_FLAGS and v), None)
         d = _resolve(cwd, where) if where else cwd
         if d and _isdir(d):
-            _add_npm_project(inst, d, mgr)
+            _add_npm_project(inst, d, mgr, _replaced(named), sub in _NPM_UPGRADE)
 
 
 def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> None:
@@ -2596,10 +2641,42 @@ def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> No
             inst.py(re.split(r"\s--", line, maxsplit=1)[0], os.path.basename(path))
 
 
+def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade, only_if_stale: bool) -> None:
+    """The packages in the project's uv.lock or poetry.lock. `upgrade` is True, or the names to move."""
+    d = os.path.abspath(cwd)
+    for _ in range(12):
+        lock = os.path.join(d, lock_name)
+        if _isfile(lock):
+            break
+        up = os.path.dirname(d)
+        if up == d or os.path.exists(os.path.join(d, ".git")):
+            return
+        d = up
+    else:
+        return
+    if only_if_stale:
+        # `uv run` installs only when the environment is behind the lockfile. It runs constantly.
+        env = os.path.join(d, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
+        try:
+            sites = glob.glob(os.path.join(glob.escape(env), "[Ll]ib", "python*", "site-packages")) \
+                + glob.glob(os.path.join(glob.escape(env), "Lib", "site-packages"))
+            if sites and max(map(os.path.getmtime, sites)) >= os.path.getmtime(lock):
+                return
+        except OSError:
+            pass
+    for pkg, ver in _py_lock_packages(_read_project_file(inst, lock) or ""):
+        name = re.sub(r"[-_.]+", "-", pkg).lower()
+        if name not in replaced:
+            inst.py(pkg if upgrade is True or name in upgrade else f"{pkg}=={ver}", lock_name)
+
+
 def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool) -> None:
     value_flags = _PY_VALUE_OPTS | {"--with", "--from", "--spec"}
     if mgr == "uvx" or mgr in ("uv", "pipx"):
         value_flags = value_flags - {"-c"}
+    if mgr in ("uv", "poetry"):
+        value_flags = value_flags | {"-P", "-p", "--python", "--upgrade-package", "--no-group", "--only-group",
+                                     "--no-extra", "--no-install-package", "--env-file", "--without", "--only"}
     first, _ = _split_args(args, value_flags, 2)
     stop = 1 if mgr == "uvx" else 3 if first == ["tool", "run"] else 2 if first[:1] == ["run"] else 0
     plain, flags = _split_args(args, value_flags, stop)                 # the rest is the tool's own
@@ -2612,9 +2689,27 @@ def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool
         if not source and plain:
             inst.py(plain[0], "")
         return
+    project = mgr in ("uv", "poetry")
     if mgr == "uv" and plain[:1] in (["pip"], ["tool"]):
-        plain = plain[1:]
+        plain, project = plain[1:], False
     sub, rest = (plain[0], plain[1:]) if plain else ("", [])
+    if project and local and sub in (("sync", "add", "run") if mgr == "uv" else ("install", "sync", "add", "update")) \
+            and not any(f in ("--no-project", "--no-sync", "--script") for f, _ in flags):
+        named = _Install()
+        for pkg in rest if sub == "add" else ():
+            named.py(pkg, "")
+        if mgr == "uv":
+            upgrade = any(f in ("-U", "--upgrade") for f, _ in flags) or \
+                {re.sub(r"[-_.]+", "-", re.split(r"[=<>!~\[ ]", v)[0]).lower()
+                 for f, v in flags if f in ("-P", "--upgrade-package")}
+        else:
+            upgrade = sub == "update" and (not rest or {re.sub(r"[-_.]+", "-", p).lower() for p in rest})
+            upgrade = upgrade or set()
+        dirs = ("--directory", "--project") if mgr == "uv" else ("-C", "--directory", "-P", "--project")
+        where = next((v for f, v in flags if f in dirs and v), None)
+        d = _resolve(cwd, where) if where else cwd
+        if d and _isdir(d):
+            _add_py_project(inst, d, f"{mgr}.lock", _replaced(named), upgrade, sub == "run")
     if sub in ("run", "x") and mgr in ("uv", "pipx"):
         # `uv run script.py` runs project code; `uv tool run X` and `pipx run X` fetch X
         if rest and not source and (mgr == "pipx" or args[:1] == ["tool"]):

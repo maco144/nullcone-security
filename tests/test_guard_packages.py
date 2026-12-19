@@ -160,6 +160,10 @@ LOCKS = {
     "npm-shrinkwrap.json": json.dumps({"lockfileVersion": 1, "dependencies": {
         "react": {"version": "19.0.0", "dependencies": {"hijacked": {"version": "5.6.1"}}}}}),
     "yarn.lock": '# yarn lockfile v1\n\n"@a/b@^1.0.0":\n  version "1.0.0"\n\nhijacked@^5.0.0, hijacked@^5.6.0:\n  version "5.6.1"\n',
+    "bun.lock": '{\n  "lockfileVersion": 1,\n  "workspaces": {\n    "": { "name": "evil", "dependencies": { "react": "^19", }, },\n  },\n'
+                '  "packages": {\n    "react": ["react@19.0.0", "", {}, "sha512-x=="],\n\n'
+                '    "evil": ["evil@workspace:packages/evil"],\n\n'
+                '    "react/alias": ["hijacked@5.6.1", "", { "dependencies": { "a": "^1" } }, "sha512-x=="],\n  }\n}\n',
     "pnpm-lock.yaml": "lockfileVersion: '9.0'\n\npackages:\n\n  '@a/b@1.0.0':\n    resolution: {}\n\n  hijacked@5.6.1(react@19.0.0):\n    resolution: {}\n",
 }
 
@@ -167,6 +171,7 @@ LOCKS = {
 @pytest.mark.parametrize("lock,cmd", [
     ("package-lock.json", "npm install"), ("package-lock.json", "npm ci"), ("package-lock.json", "npm i react"),
     ("npm-shrinkwrap.json", "npm ci"), ("yarn.lock", "yarn"), ("yarn.lock", "yarn install --frozen-lockfile"),
+    ("bun.lock", "bun install"), ("bun.lock", "bun i --frozen-lockfile"), ("bun.lock", "bun add react"),
     ("pnpm-lock.yaml", "pnpm i"), ("pnpm-lock.yaml", "pnpm install --frozen-lockfile")])
 def test_a_poisoned_lockfile_stops_a_bare_install(net, tmp_path, lock, cmd):
     (tmp_path / "package.json").write_text('{"dependencies": {"react": "^19"}}')
@@ -181,6 +186,71 @@ def test_a_poisoned_lockfile_stops_a_bare_install(net, tmp_path, lock, cmd):
     (tmp_path / lock).write_text(LOCKS[lock].replace("5.6.1", "5.6.2"))
     assert run(cmd, tmp_path) == "allow"
     assert len(net.sent[-1]) >= 2                                       # in one request
+
+
+@pytest.mark.parametrize("lock,mgr", [("package-lock.json", "npm"), ("bun.lock", "bun"), ("yarn.lock", "yarn")])
+def test_the_fix_for_a_poisoned_lockfile_is_not_blocked(net, tmp_path, lock, mgr):
+    (tmp_path / "package.json").write_text('{"dependencies": {"hijacked": "5.6.1"}}')
+    (tmp_path / lock).write_text(LOCKS[lock])
+    for good in ("5.6.2", "latest"):
+        assert run(f"{mgr} add hijacked@{good}", tmp_path) == "allow"
+    assert run(f"{mgr} upgrade", tmp_path) == "allow"
+    for bad in ("add hijacked", "add hijacked@^5", "add hijacked@5.6.1", "add react@19.0.0"):
+        assert run(f"{mgr} {bad}", tmp_path) == "block", bad
+    net.registry["hijacked"] = ({"5.6.1"}, {"latest": "5.6.1"})
+    assert run(f"{mgr} upgrade", tmp_path) == "block"
+
+
+def test_binary_bun_lockfile_says_it_was_not_read(net, tmp_path):
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "^19"}}')
+    (tmp_path / "bun.lockb").write_bytes(b"#!/usr/bin/env bun\n\0\1")
+    assert run("bun install", tmp_path) == "note" and "bun.lockb" in guard._NOTES[0]
+
+
+PY_LOCKS = {
+    "uv.lock": 'version = 1\nrequires-python = ">=3.12"\n\n[[package]]\nname = "evil-pkg"\nversion = "0.1.0"\n'
+               'source = { editable = "." }\ndependencies = [\n    { name = "hijacked" },\n]\n\n[[package]]\n'
+               'name = "evil_pkg"\nversion = "1.0"\nsource = { git = "https://x.example/a?rev=1#ab" }\n\n[[package]]\n'
+               'name = "hijacked"\nversion = "2.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+               'wheels = [\n    { url = "https://x.example/a.whl" },\n]\n\n[package.metadata]\nrequires-dist = []\n',
+    "poetry.lock": '# generated\n\n[[package]]\nname = "evil-pkg"\nversion = "1.0"\nfiles = []\n\n[package.dependencies]\n'
+                   'a = "*"\n\n[package.source]\ntype = "git"\nurl = "https://x.example"\n\n[[package]]\nname = "Hijacked"\n'
+                   'version = "2.0"\nfiles = [\n    {file = "a.whl", hash = "sha256:ab"},\n]\n\n[package.source]\n'
+                   'type = "legacy"\nurl = "https://pypi.example"\nreference = "x"\n\n[metadata]\nlock-version = "2.1"\n'}
+
+
+@pytest.mark.parametrize("lock,cmds", [
+    ("uv.lock", ("uv sync", "uv sync --frozen --extra dev", "uv run pytest", "uv run -p 3.12 pytest", "uv add requests",
+                 "python3 -m uv sync")),
+    ("poetry.lock", ("poetry install", "poetry install --no-root --with dev", "poetry sync", "poetry add requests"))])
+def test_python_lockfiles(net, tmp_path, lock, cmds):
+    net.registry["hijacked"] = ({"1.9", "2.1"}, {"latest": "2.1"})
+    (tmp_path / lock).write_text(PY_LOCKS[lock])
+    (tmp_path / "src").mkdir()
+    for cmd in cmds:
+        assert run(cmd, tmp_path) == "block", cmd
+        assert run(cmd, tmp_path / "src") == "block", cmd
+    mgr = lock.split(".")[0]
+    assert run(f"{cmds[0]} --directory {tmp_path}") == "block"
+    assert run(f"{mgr} add hijacked==2.1", tmp_path) == "allow"         # the fix
+    assert run("uv sync --upgrade" if mgr == "uv" else "poetry update", tmp_path) == "allow"
+    assert run("uv sync -P hijacked" if mgr == "uv" else "poetry update hijacked", tmp_path) == "allow"
+    for other in ("uv pip install requests", "uv tool install ruff", "uvx ruff", "uv run --no-project x.py", "uv lock",
+                  "uv run --no-sync x", "poetry run pytest", "poetry show", f"docker run img {cmds[0]}"):
+        assert run(other, tmp_path) == "allow", other
+    (tmp_path / lock).write_text(PY_LOCKS[lock].replace('"2.0"', '"2.1"'))
+    assert run(cmds[0], tmp_path) == "allow"                            # and neither evil-pkg is from an index
+
+
+def test_uv_run_is_checked_only_when_it_would_install(net, tmp_path):
+    (tmp_path / "uv.lock").write_text(PY_LOCKS["uv.lock"])
+    site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    os.utime(tmp_path / "uv.lock", (1000, 1000))
+    assert run("uv run pytest", tmp_path) == "allow" and not net.sent
+    assert run("uv sync", tmp_path) == "block"
+    os.utime(site, (900, 900))
+    assert run("uv run pytest", tmp_path) == "block"
 
 
 def test_package_json_without_a_lockfile(net, tmp_path):
