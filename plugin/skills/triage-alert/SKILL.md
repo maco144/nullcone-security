@@ -9,9 +9,8 @@ Steps:
 1. Extract all IOCs from the alert description (IPs, domains, URLs, hashes)
 2. Call `lookup_ioc(value=...)` for each extracted indicator
 3. Call `recent_threats(min_severity=7)` to check for active campaigns
-4. Cross-reference with known malware families using `list_families()` if needed
-5. Assess: known threat? active campaign? likely false positive?
-6. If confirmed new threat, submit with `submit_ioc()` to share with the network
+4. Assess: known threat? active campaign? likely false positive?
+5. If it is a confirmed new threat, ask the user whether to report it. Call `submit_ioc()` only after they agree: reports are public
 
 Format:
 - **Verdict**: Confirmed threat / Suspicious / Likely FP

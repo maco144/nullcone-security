@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-_P = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "nullcone-guard.py"
+_P = pathlib.Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "nullcone-guard.py"
 _S = importlib.util.spec_from_file_location("guard_url_ops", _P)
 guard = importlib.util.module_from_spec(_S)
 _S.loader.exec_module(guard)

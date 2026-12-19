@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "scripts")
+SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "plugin", "scripts")
 ENGINE = os.path.join(SCRIPTS, "artifact_scanner.py")
 PIN = os.path.join(SCRIPTS, "ARTIFACT_ENGINE.sha256")
 

@@ -1,254 +1,307 @@
 #!/usr/bin/env python3
 """
-Nullcone MCP Server — lightweight version for Claude Code plugin.
+Nullcone MCP server for the Claude Code plugin: six threat-lookup tools over stdio.
 
-Provides threat intelligence tools via MCP stdio transport, backed by
-the Nullcone public REST API (no auth required, zero config).
-
-Install: pip install mcp
+Standard library only, so there is nothing to install. It talks to one host, nullcone.ai, and
+needs no account or key. Until 0.1.18 it needed `pip install mcp`, and without that package the
+tools were missing.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Optional
+from datetime import datetime, timezone
 
-from mcp.server.fastmcp import FastMCP
+VERSION = "0.1.18"
+_API_URL = os.getenv("NULLCONE_API_URL", "https://nullcone.ai/api").rstrip("/")
+_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_USERINFO = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/?#]*@", re.I)
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+IOC_TYPES = ["ip", "domain", "url", "hash_md5", "hash_sha1", "hash_sha256", "email", "yara", "mutex",
+             "filepath", "asn", "ja3", "imphash", "cve", "prompt", "skill"]
 
-_API_URL = os.getenv("NULLCONE_API_URL", "https://nullcone.ai/api")
-_API_KEY = os.getenv("NULLCONE_API_KEY", "")  # optional, for submit
-_UA = "nullcone-claude-code-plugin/0.1"
-
-
-def _api_get(path: str, params: Optional[dict] = None) -> dict | list:
-    """GET request to Nullcone REST API."""
-    url = f"{_API_URL}{path}"
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, method="GET")
-    req.add_header("User-Agent", _UA)
-    if _API_KEY:
-        req.add_header("X-API-Key", _API_KEY)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read())
-
-
-def _api_post(path: str, body: dict) -> dict:
-    """POST request to Nullcone REST API."""
-    url = f"{_API_URL}{path}"
-    data = json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", _UA)
-    if _API_KEY:
-        req.add_header("X-API-Key", _API_KEY)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read())
-
-
-# ---------------------------------------------------------------------------
-# MCP Server
-# ---------------------------------------------------------------------------
-
-mcp = FastMCP(
-    "Nullcone Threat Intelligence",
-    instructions=(
-        "Threat intelligence tools backed by 1.37M+ IOCs. "
-        "Check indicators with lookup_ioc(), get current threats with recent_threats(), "
-        "submit new IOCs with submit_ioc(). Covers IPs, domains, URLs, hashes, CVEs, "
-        "prompt injection payloads, and malicious AI skill definitions.\n\n"
-        "Free, no auth required for lookups. https://nullcone.ai"
-    ),
+INSTRUCTIONS = (
+    "Nullcone is a free list of known-malicious addresses, files, packages and AI skills. This plugin's "
+    "hook already checks commands and web requests. Use lookup_ioc when the user asks about an address, "
+    "file hash, package or CVE, or before relying on one they do not know.\n"
+    "Reading a result: if found is true, likely_false_positive is false and tier is not \"unverified\", "
+    "tell the user it is known bad. If tier is \"unverified\", say the evidence is weak. found: false means "
+    "nobody has listed it, not that it is safe.\n"
+    "Call submit_ioc only when the user asks to report something: reports are public."
 )
 
 
-@mcp.tool()
-def lookup_ioc(value: str) -> dict:
-    """
-    Look up a threat indicator by exact value. Returns the full threat
-    signature if found (severity, family, confidence, tags, detection count).
+class ToolError(Exception):
+    """A problem to explain to the model in plain words."""
 
-    Args:
-        value: The IOC value (IP, domain, URL, hash, etc.)
-    """
+
+# --- API -------------------------------------------------------------------
+
+def _api(path: str, params: dict | None = None, body: dict | None = None):
+    url = _API_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    headers = {"User-Agent": f"nullcone-claude-code-plugin/{VERSION}"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
     try:
-        return _api_get("/v1/ioc", {"value": value.strip()})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return {"found": False, "value": value}
-        return {"error": str(e)}
-    except Exception as e:
-        return {"error": str(e)}
+            return None
+        if e.code == 429:
+            raise ToolError("Nullcone's rate limit was reached. Wait a minute, then try again.")
+        detail = ""
+        try:
+            detail = json.dumps(json.loads(e.read()).get("detail", ""))[:400]
+        except (ValueError, AttributeError, OSError):
+            pass
+        if 400 <= e.code < 500:
+            raise ToolError(f"Nullcone rejected the request ({e.code}): {detail or 'no reason given'}")
+        raise ToolError(f"Nullcone had a server error ({e.code}). Nothing was checked; try again later.")
+    except (urllib.error.URLError, OSError):
+        raise ToolError("Could not reach nullcone.ai. Nothing was checked; check the network connection.")
+    except ValueError:
+        raise ToolError("Nullcone returned an answer that could not be read. Nothing was checked.")
 
 
-@mcp.tool()
-def recent_threats(limit: int = 20, min_severity: int = 5) -> list[dict] | dict:
-    """
-    Return the most recently observed threat signatures.
-
-    Args:
-        limit:        Max results (1-200)
-        min_severity: Minimum severity (0-10)
-    """
+def _when(stamp) -> str | None:
+    """API times are [microseconds]; a date is shorter and readable."""
     try:
-        return _api_get("/v1/threats", {
-            "limit": max(1, min(limit, 200)),
-            "min_severity": min_severity,
-        })
-    except Exception as e:
-        return {"error": str(e)}
+        micros = stamp[0] if isinstance(stamp, list) else stamp
+        return datetime.fromtimestamp(micros / 1e6, timezone.utc).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
+        return None
 
 
-@mcp.tool()
-def submit_ioc(
-    ioc_type: str,
-    value: str,
-    severity: int = 5,
-    confidence: int = 70,
-    context: str = "",
-    tags: str = "",
-    source: str = "claude-code-plugin",
-    family_hint: str = "",
-) -> dict:
-    """
-    Submit a new threat indicator to the shared intelligence network.
-    Requires NULLCONE_API_KEY env var for authenticated submission.
-
-    Args:
-        ioc_type:    One of: ip, domain, url, hash_md5, hash_sha1, hash_sha256,
-                     email, yara, mutex, filepath, asn, ja3, imphash, cve, prompt, skill
-        value:       The indicator value
-        severity:    0-10 (5=medium, 7=high, 9=critical)
-        confidence:  0-100
-        context:     Why this is malicious
-        tags:        Comma-separated tags
-        source:      Origin of the intel
-        family_hint: Malware family name
-    """
-    if not _API_KEY:
-        return {"error": "NULLCONE_API_KEY not set. Get a free key at https://nullcone.ai"}
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-    try:
-        return _api_post("/v1/ioc", {
-            "ioc_type": ioc_type,
-            "value": value,
-            "severity": severity,
-            "confidence": confidence,
-            "context": context,
-            "tags": tag_list,
-            "source": source,
-            "family_hint": family_hint,
-        })
-    except Exception as e:
-        return {"error": str(e)}
+def _row(sig: dict) -> dict:
+    """Only the fields that help a decision: lists of these are read by the model."""
+    out = {
+        "type": sig.get("ioc_type"),
+        "value": sig.get("value"),
+        "family": sig.get("family_name"),
+        "severity": sig.get("severity"),
+        "tier": sig.get("confidence_tier"),
+        "tags": sig.get("tags"),
+        "first_seen": _when(sig.get("first_seen")),
+        "last_seen": _when(sig.get("last_seen")),
+        "likely_false_positive": bool(sig.get("is_likely_fp")),
+    }
+    if sig.get("fp_reason"):
+        out["false_positive_reason"] = sig["fp_reason"]
+    return out
 
 
-@mcp.tool()
-def search_by_type(ioc_type: str, limit: int = 50, min_severity: int = 0) -> list[dict] | dict:
-    """
-    Return threat signatures filtered by IOC type.
+# --- Tools -----------------------------------------------------------------
 
-    Args:
-        ioc_type:     One of: ip, domain, url, hash_sha256, prompt, skill, cve, etc.
-        limit:        Max results (1-500)
-        min_severity: Minimum severity (0-10)
-    """
-    try:
-        return _api_get("/v1/threats", {
-            "ioc_type": ioc_type,
-            "limit": max(1, min(limit, 500)),
-            "min_severity": min_severity,
-        })
-    except Exception as e:
-        return {"error": str(e)}
+def lookup_ioc(value: str) -> dict:
+    value = _USERINFO.sub(r"\1", value.strip())     # never send a login written into a URL
+    if not value:
+        raise ToolError("value is empty. Give one address, file hash, package or CVE id.")
+    sig = _api("/v1/ioc", {"value": value})
+    return {"found": True, **_row(sig)} if sig else {"found": False, "value": value}
 
 
-@mcp.tool()
+def recent_threats(limit: int = 20, min_severity: int = 5) -> dict:
+    rows = _api("/v1/threats", {"limit": limit, "min_severity": min_severity}) or []
+    return {"threats": [_row(r) for r in rows]}
+
+
+def search_by_type(ioc_type: str, limit: int = 20, min_severity: int = 0) -> dict:
+    rows = _api("/v1/threats", {"ioc_type": ioc_type, "limit": limit, "min_severity": min_severity}) or []
+    return {"threats": [_row(r) for r in rows]}
+
+
+def poll_since(last_id: int = 0, batch_size: int = 50, min_severity: int = 0) -> dict:
+    got = _api(f"/v1/threats/since/{last_id}", {"batch_size": batch_size, "min_severity": min_severity}) or {}
+    return {"threats": [_row(r) for r in got.get("signatures", [])], "next_id": got.get("next_id", last_id)}
+
+
 def get_stats() -> dict:
-    """Return aggregate statistics for the threat intelligence database."""
+    stats = _api("/v1/stats") or {}
+    return {k: stats[k] for k in ("total_signatures", "total_families") if k in stats}
+
+
+def submit_ioc(ioc_type: str, value: str, severity: int = 5, confidence: int = 70, context: str = "",
+               tags: str = "", family_hint: str = "") -> dict:
+    value = value.strip()
+    if _USERINFO.match(value):
+        raise ToolError("The URL contains a login. Reports are public: remove it and submit again.")
+    body = {
+        "ioc_type": ioc_type, "value": value, "severity": severity, "confidence": confidence,
+        "context": context, "tags": [t.strip() for t in tags.split(",") if t.strip()],
+        "source": "claude-code-plugin",
+    }
+    if family_hint:
+        body["family_hint"] = family_hint
+    got = _api("/v1/ioc", body=body)
+    if got is None:
+        raise ToolError("Nullcone could not accept the report. Nothing was submitted.")
+    return got
+
+
+def _int(low: int, high: int, default: int, text: str) -> dict:
+    return {"type": "integer", "minimum": low, "maximum": high, "default": default, "description": text}
+
+
+_SEVERITY = "Lowest severity to include, 0-10."
+_TYPE = {"type": "string", "enum": IOC_TYPES, "description": "Kind of indicator."}
+
+
+def _tool(fn, title: str, description: str, props: dict, required: tuple = (), writes: bool = False) -> dict:
+    return {
+        "fn": fn,
+        "spec": {
+            "name": fn.__name__, "title": title, "description": description,
+            "inputSchema": {"type": "object", "properties": props, "required": list(required),
+                            "additionalProperties": False},
+            "annotations": {"title": title, "readOnlyHint": not writes, "destructiveHint": False,
+                            "idempotentHint": not writes, "openWorldHint": True},
+        },
+    }
+
+
+TOOLS = {t["spec"]["name"]: t for t in (
+    _tool(lookup_ioc, "Look up a threat indicator",
+          "Check whether one URL, domain, IP address, file hash, package or CVE id is on Nullcone's list of "
+          "known threats. Matches the exact value only: write domains in lowercase, and for a URL check the "
+          "full URL and then its domain. Sends the value to nullcone.ai as written, so do not look up "
+          "private hosts.",
+          {"value": {"type": "string", "maxLength": 2048,
+                     "description": "One value, such as \"evil.example.com\", \"203.0.113.9\", a SHA-256, "
+                                    "\"npm:package-name\" or \"CVE-2026-12345\"."}}, ("value",)),
+    _tool(recent_threats, "List recent threats",
+          "List the threats most recently seen by Nullcone, newest first.",
+          {"limit": _int(1, 200, 20, "How many to return."), "min_severity": _int(0, 10, 5, _SEVERITY)}),
+    _tool(search_by_type, "List threats of one type",
+          "List recent threats of one type, such as malicious domains, prompt injection text (prompt) or "
+          "malicious AI skills and packages (skill), newest first.",
+          {"ioc_type": _TYPE, "limit": _int(1, 200, 20, "How many to return."),
+           "min_severity": _int(0, 10, 0, _SEVERITY)}, ("ioc_type",)),
+    _tool(get_stats, "Show database size",
+          "Return how many threat signatures and malware families Nullcone lists right now.", {}),
+    _tool(poll_since, "List threats added after an id",
+          "List threats with an id above last_id, oldest first, for copying the list in steps. Pass the "
+          "returned next_id as last_id next time.",
+          {"last_id": _int(0, 2**63 - 1, 0, "Highest id already seen; 0 starts at the beginning."),
+           "batch_size": _int(1, 500, 50, "How many to return."), "min_severity": _int(0, 10, 0, _SEVERITY)}),
+    _tool(submit_ioc, "Report a threat publicly",
+          "Report one malicious indicator to Nullcone's public list. Use only when the user asks to report "
+          "it. Everything sent, including context, is visible to anyone: leave out private names, paths "
+          "and logins. New reports are marked unverified until other sources confirm them.",
+          {"ioc_type": _TYPE, "value": {"type": "string", "minLength": 1, "maxLength": 2048,
+                                        "description": "The malicious value."},
+           "severity": _int(0, 10, 5, "5 medium, 7 high, 9 critical."),
+           "confidence": _int(0, 100, 70, "How sure the report is."),
+           "context": {"type": "string", "maxLength": 4096, "default": "",
+                       "description": "Why it is malicious. Public."},
+           "tags": {"type": "string", "default": "", "description": "Comma-separated tags."},
+           "family_hint": {"type": "string", "maxLength": 100, "default": "",
+                           "description": "Malware family, if known."}},
+          ("ioc_type", "value"), writes=True),
+)}
+
+
+def _checked(spec: dict, args) -> dict:
+    """Arguments that fit the tool's schema, or a ToolError that says what to change."""
+    if not isinstance(args, dict):
+        raise ToolError("Arguments must be an object.")
+    props = spec["inputSchema"]["properties"]
+    unknown = sorted(set(args) - set(props))
+    if unknown:
+        raise ToolError(f"Unknown argument(s): {', '.join(unknown)}. Known: {', '.join(props) or 'none'}.")
+    for name in spec["inputSchema"]["required"]:
+        if name not in args:
+            raise ToolError(f"Missing argument: {name}.")
+    for name, val in args.items():
+        rule = props[name]
+        if rule["type"] == "integer":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ToolError(f"{name} must be a whole number.")
+            if not rule["minimum"] <= val <= rule["maximum"]:
+                raise ToolError(f"{name} must be between {rule['minimum']} and {rule['maximum']}.")
+        elif not isinstance(val, str):
+            raise ToolError(f"{name} must be text.")
+        elif "enum" in rule and val not in rule["enum"]:
+            raise ToolError(f"{name} must be one of: {', '.join(rule['enum'])}.")
+        elif len(val) > rule.get("maxLength", len(val)):
+            raise ToolError(f"{name} is too long: the limit is {rule['maxLength']} characters.")
+    return args
+
+
+# --- MCP over stdio --------------------------------------------------------
+
+def _call(params: dict) -> dict:
+    tool = TOOLS[params["name"]]
     try:
-        return _api_get("/v1/stats")
-    except Exception as e:
-        return {"error": str(e)}
+        result, failed = tool["fn"](**_checked(tool["spec"], params.get("arguments") or {})), False
+    except ToolError as e:
+        result, failed = {"error": str(e)}, True
+    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}], "isError": failed}
 
 
-@mcp.tool()
-def poll_since(last_id: int = 0, batch_size: int = 1000, min_severity: int = 0) -> dict:
-    """
-    Fetch new threat signatures since a high-water mark ID. Persist next_id
-    between calls for incremental sync.
-
-    Args:
-        last_id:      Last signature ID seen (0 for all)
-        batch_size:   Max results (1-5000)
-        min_severity: Skip below this severity (0-10)
-    """
-    # Was /v1/threats?last_id=&limit= : that endpoint ignores last_id (so this returned
-    # recent threats, not a delta) and rejects limit > 500 (so the default 1000 was a 422).
-    try:
-        return _api_get(f"/v1/threats/since/{max(0, int(last_id))}", {
-            "batch_size": max(1, min(batch_size, 5000)),
-            "min_severity": min_severity,
-        })
-    except Exception as e:
-        return {"error": str(e)}
-
-
-# ---------------------------------------------------------------------------
-# Resources
-# ---------------------------------------------------------------------------
-
-@mcp.resource("threat://stats")
-def resource_stats() -> str:
-    try:
-        return json.dumps(_api_get("/v1/stats"), indent=2)
-    except Exception as e:
-        return json.dumps({"error": str(e)})
-
-
-@mcp.resource("threat://recent")
-def resource_recent() -> str:
-    try:
-        return json.dumps(_api_get("/v1/threats", {"limit": 50, "min_severity": 7}), indent=2)
-    except Exception as e:
-        return json.dumps({"error": str(e)})
+def handle(msg) -> dict | None:
+    """The reply to one JSON-RPC message, or None for a notification."""
+    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+        if isinstance(msg, dict) and ("result" in msg or "error" in msg):
+            return None
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+    if "id" not in msg:
+        return None
+    method, params = msg["method"], msg.get("params") or {}
+    reply = {"jsonrpc": "2.0", "id": msg["id"]}
+    if not isinstance(params, dict):
+        reply["error"] = {"code": -32602, "message": "params must be an object"}
+    elif method == "initialize":
+        asked = params.get("protocolVersion")
+        reply["result"] = {
+            "protocolVersion": asked if asked in _PROTOCOLS else _PROTOCOLS[0],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "nullcone", "title": "Nullcone", "version": VERSION},
+            "instructions": INSTRUCTIONS,
+        }
+    elif method == "ping":
+        reply["result"] = {}
+    elif method == "tools/list":
+        reply["result"] = {"tools": [t["spec"] for t in TOOLS.values()]}
+    elif method == "tools/call":
+        if params.get("name") not in TOOLS:
+            reply["error"] = {"code": -32602, "message": f"Unknown tool: {params.get('name')}"}
+        else:
+            reply["result"] = _call(params)
+    else:
+        reply["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+    return reply
 
 
-# ---------------------------------------------------------------------------
-# Prompts
-# ---------------------------------------------------------------------------
+def main() -> None:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        else:
+            try:
+                reply = handle(msg)
+            except Exception as e:      # one bad answer must not end the session's tools
+                print(f"nullcone mcp: {type(e).__name__}: {e}", file=sys.stderr)
+                reply = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                         "error": {"code": -32603, "message": "Internal error in the Nullcone plugin"}}
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
 
-@mcp.prompt()
-def analyze_ioc(value: str) -> str:
-    """Structured prompt for analyzing a suspicious IOC."""
-    return (
-        f"Analyze the indicator: `{value}`\n\n"
-        "1. Call lookup_ioc(value) to check the database\n"
-        "2. Report severity, family, detection count if found\n"
-        "3. Recommend: block / alert / monitor / allow\n"
-    )
-
-
-@mcp.prompt()
-def threat_brief(min_severity: int = 7) -> str:
-    """Generate a threat intelligence brief."""
-    return (
-        f"Generate a threat intel brief (min severity {min_severity}).\n"
-        f"Call recent_threats(limit=50, min_severity={min_severity}), "
-        f"get_stats()."
-    )
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    main()

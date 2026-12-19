@@ -22,7 +22,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 HERE = os.path.dirname(__file__)
-GUARD = os.path.join(HERE, "..", "scripts", "nullcone-guard.py")
+GUARD = os.path.join(HERE, "..", "plugin", "scripts", "nullcone-guard.py")
 
 
 def load_guard(env=None):

@@ -16,8 +16,8 @@ from contextlib import nullcontext, redirect_stderr
 from unittest import mock
 
 HERE = os.path.dirname(__file__)
-GUARD = os.path.join(HERE, "..", "scripts", "nullcone-guard.py")
-HOOKS = os.path.join(HERE, "..", "hooks", "hooks.json")
+GUARD = os.path.join(HERE, "..", "plugin", "scripts", "nullcone-guard.py")
+HOOKS = os.path.join(HERE, "..", "plugin", "hooks", "hooks.json")
 HOST = "c2.example"          # RFC 6761 reserved
 
 

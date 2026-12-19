@@ -8,8 +8,8 @@ Generate a threat intelligence brief using the Nullcone MCP tools.
 Steps:
 1. Call `get_stats()` for a database overview
 2. Call `recent_threats(limit=30, min_severity=7)` for current high-severity activity
-3. Call `list_families()` to identify active malware families
-4. Highlight any AI-native threats (ioc_type = "prompt" or "skill")
+3. Call `search_by_type(ioc_type="prompt", limit=10)` and `search_by_type(ioc_type="skill", limit=10)` for threats aimed at AI agents
+4. Group the results by family to find the most active ones
 
 Format as a security brief with sections:
 - **Threat Summary** — total active threats, top families

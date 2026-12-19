@@ -1,0 +1,86 @@
+# Nullcone
+
+Nullcone checks what Claude is about to do against a free, public list of known threats. If a command would contact a known-malicious address, or load a file that carries hidden code, the plugin stops it before it runs and tells Claude why.
+
+There is no account, no API key and nothing to install besides Python 3.9 or later. It works in Claude Code, and its hooks also load in Cowork.
+
+```
+/plugin install nullcone --marketplace maco144/nullcone-security
+```
+
+## What it checks
+
+| When Claude is about to | The plugin |
+|---|---|
+| Run a shell command, or a skill runs one while loading | Looks up the addresses, links and AI models the command would contact. Blocks known threats. |
+| Load a pickle, a compiled Python file or a git folder | Scans it on your machine, without running it. Blocks it if it carries hidden code. |
+| Fetch a web page | Looks up the address. Blocks known threats. |
+| Call another MCP tool | Does the same checks on the addresses and commands passed to the tool. |
+| Write or edit a file | Blocks common prompt injection phrases. Tells Claude about known threats in the text, and lets the write go ahead. |
+| Read a prompt you typed | Tells Claude about known threats or prompt injection phrases in it. Never blocks. |
+
+A command that only mentions a listed address, such as searching a log for it, is allowed, and Claude gets a note. So is an address that only one unconfirmed source has listed.
+
+## Try it
+
+1. **Check an address.** "Is 91.92.242.30 a known threat?" Claude looks it up and reports its severity, malware family and how well confirmed it is.
+2. **Get a briefing.** `/nullcone:threat-brief` summarises the most serious threats seen recently, including those aimed at AI agents.
+3. **Sort out an alert.** `/nullcone:triage-alert Outbound connection to 91.92.242.30 from build-server-2` gives a verdict, the evidence and what to do next.
+4. **See a block.** Ask Claude to run `curl http://91.92.242.30/`. The address is a real, listed malware server, so the plugin stops the command before it connects.
+
+`/nullcone:analyze-ioc` looks at one suspicious item in more depth, and the `security-analyst` agent reviews code and settings for risky addresses.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `lookup_ioc` | Checks one address, file hash, package or CVE id |
+| `recent_threats` | Lists the latest threats |
+| `search_by_type` | Lists threats of one kind, such as domains or malicious AI skills |
+| `get_stats` | Shows how many threats are listed |
+| `poll_since` | Lists threats added after a given id |
+| `submit_ioc` | Reports a threat to the public list. Claude is told to use it only when you ask. |
+
+## What leaves your machine
+
+The plugin contacts one host, `nullcone.ai`, over HTTPS.
+
+- **Automatic checks** send one SHA-256 hash for each address, link, file hash or model name. The readable value is not sent, and neither are your commands, files or prompts. A login written into a link is removed before hashing. Anyone can hash a well-known address and compare, so a hash does not hide a value that is easy to guess.
+- **The tools above** send the value you ask about in readable form. Reports made with `submit_ioc` are public.
+- **Sharing blocked skills** is off unless you set `NULLCONE_TELEMETRY=1`. Then, when a skill is blocked for contacting a known threat, the plugin reports the SHA-256 hash of the skill file and the listed threat. It does not send the skill's name, location or content.
+
+Nullcone's access logs keep each request with your IP address and the time for up to 90 days. See the [privacy policy](https://nullcone.ai/privacy.html).
+
+File scans happen on your machine. The plugin keeps a small file in your temporary folder so it does not repeat a warning in the same session and, with sharing on, a list of reported hashes in `~/.cache/nullcone`.
+
+## What it does not catch
+
+- Threats nobody has listed yet. No match does not mean safe.
+- Packages installed by name. `npm install some-package` is not looked up; ask Claude to check `npm:some-package` first.
+- Addresses a script builds or contacts while it runs. The plugin reads the command, and not everything the command goes on to do.
+- Files a script loads by itself, such as `python train.py` calling `torch.load`.
+- Very large commands and files. The plugin says which ones it did not check.
+- Anything while `nullcone.ai` cannot be reached. Lookups then let commands through, so an outage never stops your work. File scans still run.
+
+## Settings
+
+All are optional environment variables.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NULLCONE_MIN_SEVERITY` | `5` | Ignore listed threats below this severity, from 0 to 10 |
+| `NULLCONE_BLOCK_TIERS` | `community,validated,enterprise` | How well confirmed a threat must be to block. Add `unverified` to block on single reports. |
+| `NULLCONE_TELEMETRY` | off | Set to `1` to share blocked skills, as described above |
+| `NULLCONE_API_URL` | `https://nullcone.ai/api` | Use another Nullcone server |
+
+## If something goes wrong
+
+- **A command was blocked by mistake.** The message names the listed item. If you trust it, run the command in your own terminal, and please [report it](https://github.com/maco144/nullcone-security/issues).
+- **Nothing is ever checked.** Run `python3 --version` and make sure it is 3.9 or later. Then run `claude --debug` and look for `nullcone-guard`.
+- **The tools are missing.** Run `/mcp` and look for `nullcone`.
+
+Questions and security reports: [hi@nullcone.ai](mailto:hi@nullcone.ai) or [GitHub issues](https://github.com/maco144/nullcone-security/issues).
+
+## License
+
+[Rising Sun License v1.0](LICENSE). Free for personal use, education and research. Products that earn money from this software have further terms.

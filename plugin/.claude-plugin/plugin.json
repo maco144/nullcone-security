@@ -1,7 +1,8 @@
 {
   "name": "nullcone",
-  "description": "Automatic threat intelligence protection for Claude Code. Checks every URL, IP, domain, and hash against 1.37M+ IOCs before execution. Blocks known-malicious indicators, scans for prompt injection, and provides real-time threat intel tools.",
-  "version": "0.1.17",
+  "displayName": "Nullcone",
+  "description": "Checks the web addresses, downloads and AI models Claude is about to use against Nullcone's free list of known threats, and blocks known-malicious ones first. Also scans Python pickles and git folders on your machine for hidden code. No account or API key.",
+  "version": "0.1.18",
   "author": {
     "name": "Nullcone",
     "email": "hi@nullcone.ai",
@@ -10,6 +11,15 @@
   "homepage": "https://nullcone.ai",
   "repository": "https://github.com/maco144/nullcone-security",
   "license": "Rising-Sun-1.0",
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/maco144/nullcone-security/blob/main/plugin/README.md",
+  "supportUrl": "https://github.com/maco144/nullcone-security/issues",
+  "privacyPolicyUrl": "https://nullcone.ai/privacy.html",
+  "network": {
+    "hosts": [
+      "nullcone.ai"
+    ]
+  },
   "keywords": [
     "security",
     "threat-intelligence",
@@ -18,5 +28,6 @@
     "prompt-injection",
     "mcp",
     "protection"
-  ]
+  ],
+  "termsOfServiceUrl": "https://nullcone.ai/terms.html"
 }

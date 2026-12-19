@@ -15,7 +15,7 @@ import time
 import pytest
 
 spec = importlib.util.spec_from_file_location(
-    "guard", os.path.join(os.path.dirname(__file__), "..", "scripts", "nullcone-guard.py")
+    "guard", os.path.join(os.path.dirname(__file__), "..", "plugin", "scripts", "nullcone-guard.py")
 )
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)

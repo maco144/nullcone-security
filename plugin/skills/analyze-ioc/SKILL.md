@@ -10,7 +10,7 @@ Steps:
 2. If found, report: severity, malware family, detection count, first/last seen, tags
 3. If not found, assess the indicator structure and recommend monitoring
 4. Recommend an action: **block** / **alert** / **monitor** / **allow**
-5. If this is a confirmed new threat not in the DB, offer to submit it with `submit_ioc()`
+5. If the user confirms it is malicious and it is not listed, offer to report it. Call `submit_ioc()` only after they agree: reports are public
 
 Format:
 - **Status**: Known threat / Unknown / Likely benign

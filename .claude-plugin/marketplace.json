@@ -5,14 +5,14 @@
     "email": "hi@nullcone.ai"
   },
   "metadata": {
-    "description": "Free security layer for AI coding agents. Automatically blocks malicious IPs, domains, prompt injections, and AI skill attacks."
+    "description": "Security plugin for AI coding agents: blocks known-malicious addresses, packages and files before they are used."
   },
   "plugins": [
     {
       "name": "nullcone",
       "source": "./plugin",
-      "description": "Automatic threat intelligence protection for Claude Code. Checks every command against 1.37M+ IOCs.",
-      "version": "0.1.17",
+      "description": "Checks the web addresses, downloads and AI models Claude is about to use against Nullcone's free list of known threats, and blocks known-malicious ones first. Also scans Python pickles and git folders on your machine for hidden code. No account or API key.",
+      "version": "0.1.18",
       "author": {
         "name": "Nullcone",
         "email": "hi@nullcone.ai"

@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-GUARD_PATH = os.path.join(os.path.dirname(__file__), "..", "scripts", "nullcone-guard.py")
+GUARD_PATH = os.path.join(os.path.dirname(__file__), "..", "plugin", "scripts", "nullcone-guard.py")
 spec = importlib.util.spec_from_file_location("guard_artifacts_under_test", GUARD_PATH)
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)

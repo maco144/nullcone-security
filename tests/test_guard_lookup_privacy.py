@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 SPEC = importlib.util.spec_from_file_location(
-    "nullcone_guard_privacy", Path(__file__).resolve().parent.parent / "scripts" / "nullcone-guard.py")
+    "nullcone_guard_privacy", Path(__file__).resolve().parent.parent / "plugin" / "scripts" / "nullcone-guard.py")
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 guard._TLDS |= {"example"}      # these tests' hosts; a bare name needs a real ending (0.1.17)
