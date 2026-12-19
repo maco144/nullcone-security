@@ -268,6 +268,90 @@ def test_pdm_other_lockfile(net, tmp_path):
     assert run("pdm sync", tmp_path) == "allow" and run("pdm sync -L pdm.win.lock", tmp_path) == "block"
 
 
+PYPROJECT = """
+[project]   # evil-pkg
+name = "shop"
+description = '''
+dependencies = ["evil-pkg"]
+'''
+dependencies = [
+    "requests[socks]>=2",   # "evil-pkg"
+    %s
+]
+[project.optional-dependencies]
+dev = ["pytest", "shop[x]"]
+[project.scripts]
+evil-pkg = "shop:main"
+[tool.ruff]
+select = ["evil-pkg"]
+"""
+
+
+@pytest.mark.parametrize("extra,want", [
+    ('"evil-pkg"', "block"), ("'Evil_Pkg >=1 ; python_version < \"4\"',", "block"), ('"hijacked==2.0"', "block"),
+    ('"hijacked (==2.0)"', "block"), ('"hijacked"', "allow"), ('"hijacked==1.9"', "allow"), ("", "allow"),
+    ('"evil-pkg @ git+https://x.example/a"', "allow"),
+    (']\n[dependency-groups]\ndev = [{include-group = "evil-pkg"}, "evil-pkg"', "block"),
+    (']\n[dependency-groups]\ndev = [{include-group = "evil-pkg"}', "allow"),
+    (']\noptional-dependencies.x = ["evil-pkg"', "block"), (']\n[tool.poetry.dependencies]\nhijacked.version = "2.0"\n[x]\ny = [', "block"),
+    (']\n[tool.poetry.dependencies."evil.pkg"]\nversion = "2.0"\n[x]\ny = [', "block"),
+    (']\n[build-system]\nrequires = ["evil-pkg"', "block"), (']\n[tool.uv]\ndev-dependencies = ["evil-pkg"', "block"),
+    ('"evil-pkg"]\n[tool.uv.sources]\nevil_pkg = { git = "https://x.example/a" }\n[x]\ny = [', "allow"),
+    ('"evil-pkg"]\n[tool.uv.sources]\nevil-pkg.workspace = true\n[x]\ny = [', "allow"),
+    (']\n[[tool.poetry.dependencies.hijacked]]\nversion = "1.9"\n[[tool.poetry.dependencies.hijacked]]\nversion = "2.0"\n'
+     '[x]\ny = [', "block"),
+    (']\n[tool.pdm.dev-dependencies]\nt = ["evil-pkg"', "block"),
+    (']\n[tool.poetry.dependencies]\npython = "^3.9"\nevil-pkg = "^1.0"\n[x]\ny = [', "block"),
+    (']\n[tool.poetry.group.dev.dependencies]\nhijacked = { version = "2.0", optional = true }\n[x]\ny = [', "block"),
+    (']\n[tool.poetry.dependencies.hijacked]\nversion = "2.0"\nextras = ["a"]\n[x]\ny = [', "block"),
+    (']\n[tool.poetry.dependencies]\nevil-pkg = { git = "https://x.example/a" }\n[x]\ny = [', "allow"),
+    (']\n[tool.poetry.dependencies]\nhijacked = [{ version = "1.9", python = "<3" }, { version = "2.0" }]\n[x]\ny = [', "block"),
+])
+def test_pyproject_without_a_lockfile(net, tmp_path, extra, want):
+    net.registry["hijacked"] = ({"1.9", "2.1"}, {"latest": "2.1"})
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT % extra)
+    (tmp_path / "src").mkdir()
+    for cmd in ("uv sync", "uv run pytest", "uv add rich", "poetry install", "pdm install", "pip install -e .",
+                "pip install '.[dev]'", "uv pip install -r pyproject.toml", "python3 -m pip install ./"):
+        assert run(cmd, tmp_path) == want, cmd
+    assert run("uv sync", tmp_path / "src") == want
+    for cmd in ("pytest", "uv pip install rich", "pipenv install", "pip install rich", "uv tool install ruff"):
+        assert run(cmd, tmp_path) == "allow", cmd
+
+
+@pytest.mark.parametrize("line,want", [
+    ('evil-pkg = "*"', "block"), ('hijacked = "==2.0"', "block"), ('hijacked = {version = "==2.0", extras = ["a"]}', "block"),
+    ('evil-pkg = {git = "https://x.example/a"}', "allow"), ('evil-pkg = {path = ".", editable = true}', "allow"),
+    ('hijacked = "*"', "allow"), ('[scripts]\nevil-pkg = "python x.py"', "allow"), ('[dev-packages]\nevil-pkg = "*"', "block")])
+def test_pipfile_without_a_lockfile(net, tmp_path, line, want):
+    (tmp_path / "Pipfile").write_text('[[source]]\nname = "evil-pkg"\nurl = "https://pypi.org/simple"\n\n[packages]\n'
+                                      f'requests = "*"\n{line}\n\n[requires]\npython_version = "3.12"\n')
+    assert run("pipenv install", tmp_path) == want and run("pipenv install --dev requests", tmp_path) == want
+
+
+def test_lockfile_version_wins_over_pyproject(net, tmp_path):
+    net.registry["hijacked"] = ({"2.0"}, {"latest": "2.0"})
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT % '"hijacked"')
+    assert run("uv sync", tmp_path) == "block"
+    (tmp_path / "uv.lock").write_text('[[package]]\nname = "hijacked"\nversion = "1.9"\n')
+    assert run("uv sync", tmp_path) == "allow"
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT % '"hijacked", "evil-pkg"')      # added, not locked yet
+    assert run("uv sync", tmp_path) == "block"
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT % '"hijacked==2.0"')
+    (tmp_path / "uv.lock").unlink()
+    assert run("uv add hijacked==1.9", tmp_path) == "allow"             # the fix
+
+
+def test_odd_pyproject_never_crashes_or_hangs(net, tmp_path):
+    import time
+    t = time.time()
+    for bad in ("", "[", "]]]", "[project\ndependencies = [", 'x = """' * 20000, "[{" * 100_000, '"\\' * 100_000,
+                "a = {" * 50_000, "[tool.poetry.dependencies]\n" + "{ " * 50_000, "dependencies = [\n" + "'a',\n" * 200_000):
+        (tmp_path / "pyproject.toml").write_text(bad)
+        assert run("uv sync", tmp_path) in ("allow", "note")
+    assert time.time() - t < 10
+
+
 def test_uv_run_is_checked_only_when_it_would_install(net, tmp_path):
     (tmp_path / "uv.lock").write_text(PY_LOCKS["uv.lock"])
     site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages"

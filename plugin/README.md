@@ -48,7 +48,7 @@ A command that only mentions a listed address, such as searching a log for it, i
 The plugin contacts `nullcone.ai` over HTTPS, and in one case the public npm or PyPI registry.
 
 - **Automatic checks** send one SHA-256 hash for each address, link, file hash or model name. The readable value is not sent, and neither are your commands, files or prompts. A login written into a link is removed before hashing. Anyone can hash a well-known address and compare, so a hash does not hide a value that is easy to guess.
-- **Package installs** send the SHA-256 hash of each package name, for the packages in the command and in the project's lockfile, `package.json` or requirements file. Versions are compared on your machine. If a package is on the list for only some of its versions, the plugin asks `registry.npmjs.org` or `pypi.org` which version would be installed. The registries are never asked about a package that is not already on the public list, so private names are not sent to them.
+- **Package installs** send the SHA-256 hash of each package name, for the packages in the command and in the project's lockfile, `package.json`, `pyproject.toml`, `Pipfile` or requirements file. Versions are compared on your machine. If a package is on the list for only some of its versions, the plugin asks `registry.npmjs.org` or `pypi.org` which version would be installed. The registries are never asked about a package that is not already on the public list, so private names are not sent to them.
 - **The tools above** send the value you ask about in readable form. Reports made with `submit_ioc` are public.
 - **Sharing blocked skills** is off unless you set `NULLCONE_TELEMETRY=1`. Then, when a skill is blocked for contacting a known threat, the plugin reports the SHA-256 hash of the skill file and the listed threat. It does not send the skill's name, location or content.
 
@@ -59,7 +59,7 @@ File scans happen on your machine. The plugin keeps a small file in your tempora
 ## What it does not catch
 
 - Threats nobody has listed yet. No match does not mean safe.
-- Some package sources: packages installed from a URL or git, dependencies that are not in a lockfile yet, and bun's old binary `bun.lockb`. The lockfiles of npm, pnpm, yarn, bun, uv, poetry, pdm and pipenv are read.
+- Some package sources: packages installed from a URL or git, dependencies listed only in `setup.py` or `setup.cfg`, and bun's old binary `bun.lockb`. The lockfiles of npm, pnpm, yarn, bun, uv, poetry, pdm and pipenv are read. Without a lockfile, only the packages `package.json`, `pyproject.toml` or the `Pipfile` name are checked, not the ones those bring in.
 - Addresses a script builds or contacts while it runs. The plugin reads the command, and not everything the command goes on to do.
 - Files a script loads by itself, such as `python train.py` calling `torch.load`.
 - Very large commands and files. The plugin says which ones it did not check.

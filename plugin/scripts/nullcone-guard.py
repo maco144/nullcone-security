@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import glob
 import hashlib
+import itertools
 import importlib.util
 import json
 import os
@@ -2404,6 +2405,8 @@ class _Install:
             if ":" in spec or "/" in spec:
                 return                                                  # name @ https://…
             spec = "==" + spec if spec[:1].isdigit() else None if spec == "latest" else spec
+        elif spec.startswith("(") and spec.endswith(")"):
+            spec = spec[1:-1].strip()                                   # "x (>=1.0)", as poetry writes it
         elif spec and spec[0] not in "=<>!~(":
             return
         self.add("pypi", re.sub(r"[-_.]+", "-", m.group(1)).lower(), spec, where)
@@ -2641,6 +2644,8 @@ def _npm_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: boo
 
 
 def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> None:
+    if path and os.path.basename(path) == "pyproject.toml":             # uv pip install -r pyproject.toml
+        return _add_py_manifest(inst, path)
     text = _read_project_file(inst, path) if path else None
     for line in (text or "").replace("\\\n", " ").splitlines():
         line = re.sub(r"(?:^|\s)#.*", "", line).strip()
@@ -2651,39 +2656,150 @@ def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> No
             inst.py(re.split(r"\s--", line, maxsplit=1)[0], os.path.basename(path))
 
 
-def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade, only_if_stale: bool) -> None:
-    """The packages in the project's Python lockfile. `upgrade` is True, or the names to move."""
+# An unclosed string runs to the end of its line, so that bad input is still read once, not once per quote.
+_TOML_TOKEN_RE = re.compile(r'"""[\s\S]*?(?:"""|\Z)|\'\'\'[\s\S]*?(?:\'\'\'|\Z)|"(?:\\.|[^"\\\n])*"?|\'[^\'\n]*\'?|#[^\n]*|[\[\]{}\n]')
+_TOML_STR_RE = re.compile(r'"((?:\\.|[^"\\\n])*)"?|\'([^\'\n]*)\'?')
+_NOT_INDEX_RE = re.compile(r"\b(?:git|url|path|file|workspace|editable)\s*=")
+_POETRY_DEPS_RE = re.compile(r"tool\.poetry\.(?:dev-dependencies|(?:group\.[^.]+\.)?dependencies)")
+
+
+def _toml_statements(text: str):
+    """(section, key, raw value) for each `key = value`, comments removed, values over many lines joined.
+    A [section] header itself comes as (section, "", "")."""
+    section, parts, depth, last = "", [], 0, 0
+    for m in itertools.chain(_TOML_TOKEN_RE.finditer(text), (None,)):
+        tok = m.group() if m else "\n"
+        parts.append(text[last:m.start()] if m else text[last:])
+        last = m.end() if m else len(text)
+        if tok in "[{":
+            depth += 1
+        elif tok in "]}":
+            depth = max(0, depth - 1)
+        elif tok[0] == "#":
+            continue
+        elif tok == "\n" and depth == 0:
+            line, parts = "".join(parts).strip(), []
+            if line.startswith("["):
+                # ["github3.py"]: a dot inside quotes is part of the name; "-" is the same name to an index
+                section = re.sub(r"[\"']([^\"']*)[\"']", lambda q: q.group(1).replace(".", "-"), line.strip("[] "))
+                section = re.sub(r"\s", "", section)
+                yield section, "", ""
+            elif "=" in line:
+                key, _, value = line.partition("=")
+                key, where = key.strip(), section
+                if "." in key and key[:1] not in "\"'":                 # optional-dependencies.dev = [...]
+                    more, _, key = key.rpartition(".")
+                    where = f"{section}.{more}".strip(".")
+                yield where, key.strip("\"'"), value.strip()
+            continue
+        parts.append(tok)
+
+
+def _toml_strings(value: str) -> list[str]:
+    return [a or b for a, b in _TOML_STR_RE.findall(value)]
+
+
+def _manifest_requirements(text: str, pipfile: bool) -> list[str]:
+    """What a pyproject.toml (standard, uv, pdm and poetry tables) or a Pipfile asks an index for."""
+    lists: list[str] = []
+    tables: list[tuple[str, str]] = []                                  # name = "^1.0" or { version = "^1.0" }
+    nested: list[tuple[str, list[str]]] = []                            # [tool.poetry.dependencies.name]
+    own, elsewhere = "", set()
+
+    def norm(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    for section, key, value in _toml_statements(text):
+        if not key:
+            if _POETRY_DEPS_RE.fullmatch(section.rpartition(".")[0]):
+                nested.append((section.rpartition(".")[2], []))
+        elif pipfile:
+            if section and section.split(".")[0] not in ("source", "requires", "scripts", "pipenv", "pipfile"):
+                tables.append((key, value))
+        elif (section, key) == ("project", "name"):
+            own = norm("".join(_toml_strings(value)[:1]))
+        elif (section, key) in (("project", "dependencies"), ("build-system", "requires"), ("tool.uv", "dev-dependencies")) \
+                or section in ("project.optional-dependencies", "dependency-groups", "tool.pdm.dev-dependencies") \
+                or (section, key) == ("project", "optional-dependencies"):
+            lists += _toml_strings(value if key == "optional-dependencies" else re.sub(r"\{[^{}]*\}", "", value))
+        elif (section + ".").startswith("tool.uv.sources."):            # x = { git = … }, x.workspace = true
+            if _NOT_INDEX_RE.search(f"{key} = {value}"):
+                elsewhere.add(norm((section + "." + key).split(".")[3]))
+        elif _POETRY_DEPS_RE.fullmatch(section):
+            tables.append((key, value))
+        elif _POETRY_DEPS_RE.fullmatch(section.rpartition(".")[0]):
+            if not nested or nested[-1][0] != section.rpartition(".")[2]:
+                nested.append((section.rpartition(".")[2], []))
+            nested[-1][1].append(f"{key} = {value}")
+    tables += [(name, "{" + ", ".join(kv) + "}") for name, kv in nested]
+    for name, value in tables:
+        for one in re.findall(r"\{[^{}]*\}", value) or [value]:
+            if one.startswith("{"):
+                if _NOT_INDEX_RE.search(one):
+                    continue
+                m = re.search(r"\bversion\s*=\s*[\"']([^\"'\n]*)", one)
+                version = m.group(1) if m else ""
+            else:
+                version = "".join(_toml_strings(one)[:1])
+            if pipfile or norm(name) != "python":
+                lists.append(name if version.strip() in ("", "*") else f"{name}@{version.strip()}")
+    return [r for r in lists if norm(re.split(r"[^\w.-]", r.strip(), maxsplit=1)[0]) not in elsewhere | {own}]
+
+
+def _add_py_manifest(inst: _Install, path: str, skip=frozenset(), upgrade=frozenset()) -> None:
+    found = _Install()
+    base = os.path.basename(path)
+    for req in _manifest_requirements(_read_project_file(inst, path) or "", base == "Pipfile"):
+        found.py(req, base)
+    for (provider, name), specs in found.wanted.items():
+        for spec in specs if name not in skip else ():
+            inst.add(provider, name, None if upgrade is True or name in upgrade else spec, base)
+
+
+def _find_up(cwd: str, name: str) -> Optional[str]:
+    """The nearest file of this name, from cwd up to the top of the repository."""
     d = os.path.abspath(cwd)
     for _ in range(12):
-        lock = os.path.join(d, lock_name)
-        if _isfile(lock):
-            break
+        if _isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
         up = os.path.dirname(d)
         if up == d or os.path.exists(os.path.join(d, ".git")):
-            return
+            break
         d = up
-    else:
+    return None
+
+
+def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade, only_if_stale: bool) -> None:
+    """The packages in the project's Python lockfile, and those pyproject.toml or the Pipfile asks for that
+    are not locked yet. `upgrade` is True, or the names to move."""
+    lock = _find_up(cwd, lock_name)
+    manifest = _find_up(cwd, "Pipfile" if lock_name == "Pipfile.lock" else "pyproject.toml")
+    if not lock and not manifest:
         return
     if only_if_stale:
-        # `uv run` installs only when the environment is behind the lockfile. It runs constantly.
-        env = os.path.join(d, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
+        # `uv run` installs only when the environment is behind the project files. It runs constantly.
+        env = os.path.join(os.path.dirname(lock or manifest), os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
         try:
             sites = glob.glob(os.path.join(glob.escape(env), "[Ll]ib", "python*", "site-packages")) \
                 + glob.glob(os.path.join(glob.escape(env), "Lib", "site-packages"))
-            if sites and max(map(os.path.getmtime, sites)) >= os.path.getmtime(lock):
+            if sites and max(map(os.path.getmtime, sites)) >= max(os.path.getmtime(f) for f in (lock, manifest) if f):
                 return
         except OSError:
             pass
-    text = _read_project_file(inst, lock)
+    locked = set(replaced)
+    text = _read_project_file(inst, lock) if lock else None
     try:
         found = list((_pipfile_lock_packages if lock_name == "Pipfile.lock" else _py_lock_packages)(text)) if text else []
     except (ValueError, AttributeError, TypeError, RecursionError):
         inst.unread.append(lock)
-        return
+        found = []
     for pkg, ver in found:
         name = re.sub(r"[-_.]+", "-", pkg).lower()
+        locked.add(name)
         if name not in replaced:
             inst.py(pkg if upgrade is True or name in upgrade else f"{pkg}=={ver}", lock_name)
+    if manifest:
+        _add_py_manifest(inst, manifest, locked, upgrade)
 
 
 # Subcommands that install what the project's lockfile holds, and the flags that name the project.
@@ -2749,6 +2865,10 @@ def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool
         for pkg in rest[1:] if sub == "inject" else rest:
             inst.py(pkg, "")
     if local:
+        for pkg in rest if sub != "sync" else ():                       # pip install -e '.[dev]'
+            d = _resolve(cwd, re.sub(r"\[[^\]]*\]$", "", pkg)) if re.match(r"[./~]", pkg) else None
+            if d and _isfile(os.path.join(d, "pyproject.toml")):
+                _add_py_manifest(inst, os.path.join(d, "pyproject.toml"))
         files = [v for f, v in flags if f in ("-r", "--requirement", "--requirements") and v]
         files += [f[2:] for f, _ in flags if f.startswith("-r") and len(f) > 2]     # -rrequirements.txt
         files += rest if sub == "sync" and mgr == "uv" else []
