@@ -61,9 +61,13 @@ _BLOCK_TIERS = frozenset(
 
 def _lookup(value: str) -> Optional[dict]:
     """Look up an IOC value via the Nullcone public API."""
+    return _query("value", value.strip())
+
+
+def _query(param: str, value: str) -> Optional[dict]:
+    """The row matching value= or hash=, if it is one the guard should act on."""
     try:
-        encoded = urllib.parse.quote(value.strip(), safe="")
-        url = f"{_API_URL}/v1/ioc?value={encoded}"
+        url = f"{_API_URL}/v1/ioc?{param}={urllib.parse.quote(value, safe='')}"
         req = urllib.request.Request(url, method="GET")
         req.add_header("User-Agent", "nullcone-claude-code-plugin/0.1")
         with urllib.request.urlopen(req, timeout=3) as resp:
@@ -160,7 +164,8 @@ _RE_DOMAIN = re.compile(
 _RE_URL = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+')
 _RE_SHA256 = re.compile(r'\b[a-fA-F0-9]{64}\b')
 
-# Known safe — never look these up
+# Known safe — the HOST is never looked up. Links on the ones where anybody can publish
+# are checked by _check_hosted instead.
 _SAFE_DOMAINS = frozenset({
     "localhost", "127.0.0.1", "0.0.0.0",
     "github.com", "api.github.com", "raw.githubusercontent.com",
@@ -214,7 +219,11 @@ def _extract_indicators(text: str) -> dict[str, set[str]]:
         if not any(ip.startswith(p) for p in _SAFE_IP_PREFIXES):
             ind["ip"].add(ip)
 
-    for domain in _RE_DOMAIN.findall(text):
+    # private-repo.git in a GitHub link is not a domain, and must not be sent as one.
+    names = text
+    for link in sorted(_hosted_links(text), key=len, reverse=True):
+        names = names.replace(link, " ")
+    for domain in _RE_DOMAIN.findall(names):
         d = domain.lower()
         if d not in _SAFE_DOMAINS and not any(d.endswith(ext) for ext in _FILE_EXTENSIONS):
             ind["domain"].add(d)
@@ -397,6 +406,83 @@ def _reaching_values(command: str, values, _depth: int = 0) -> set:
             reaching |= present
 
     return reaching
+
+
+# ---------------------------------------------------------------------------
+# Malware hosted on trusted sites (0.1.14)
+# ---------------------------------------------------------------------------
+#
+# WHY: _SAFE_DOMAINS skipped every URL on github.com before any lookup. The hijacked
+# zotero-mcp-server 0.18.1 (Socket, 2026-12-11) fetched its payloads from
+# raw.githubusercontent.com, and the guard allowed both exact URLs while the corpus
+# listed them. The host stays trusted; the full link is now checked.
+#
+#   - Only links the command would FETCH. Files, prompts and notes are full of GitHub
+#     links, and each one would cost a round trip to learn nothing.
+#   - Only a HASH leaves the machine, never the link: it can name a private repository.
+#     Credentials, query and fragment are dropped first, they can carry tokens.
+
+_HOSTED = ("github.com", "raw.githubusercontent.com", "gist.githubusercontent.com",
+           "objects.githubusercontent.com", "files.pythonhosted.org", "registry.npmjs.org")
+# Stops before ? # & so a query string cannot hide the link from _reaching_values, which
+# splits commands on &. The scheme is optional because curl's is. Anchored on the host, with
+# the text before it checked separately, so a 4 MB command stays linear.
+_HOSTED_RE = re.compile(
+    r"(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
+# No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
+_HOSTED_LEAD_RE = re.compile(r"(?:^|[^\w.@/-])((?:https?://)?(?:[^\s/@'\"<>?#&;|`()\\,]{1,256}@)?)\Z", re.I)
+_MAX_HOSTED_FOUND = 1000
+_GITHUB_FILE_RE = re.compile(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I)
+_MAX_HOSTED = 50
+
+
+def _hosted_links(text: str) -> set[str]:
+    """Links on trusted publishing hosts, exactly as written in the text."""
+    links: set[str] = set()
+    for n, m in enumerate(_HOSTED_RE.finditer(text)):
+        if n >= 100_000:                  # megabytes of repeated links: stay inside the hook's time
+            break
+        start = max(0, m.start() - 270)
+        lead = _HOSTED_LEAD_RE.search(text[start:m.start()])
+        if lead:
+            links.add(lead.group(1) + m.group())
+            if len(links) >= _MAX_HOSTED_FOUND:
+                break
+    return links
+
+
+def _hosted_forms(link: str) -> list[str]:
+    """The URLs a corpus row for this link could have been stored under."""
+    rest = re.sub(r"^https?://", "", link, flags=re.I)
+    authority, _, path = rest.partition("/")
+    host = re.sub(r"^www\.|:\d+$", "", authority.rsplit("@", 1)[-1].lower())
+    path = path.rstrip("/.")
+    forms = [f"{host}/{path}"]
+    if host == "github.com" and path.endswith(".git"):
+        forms.append(f"{host}/{path[:-4]}")
+    # One file has two addresses: github.com/o/r/raw/REF/f redirects to raw.githubusercontent.com.
+    m = _GITHUB_FILE_RE.fullmatch(forms[0])
+    if m:
+        forms.append("raw.githubusercontent.com/" + "/".join(m.groups()))
+    elif host == "raw.githubusercontent.com" and path.count("/") >= 3:
+        owner, repo, tail = path.split("/", 2)
+        forms += [f"github.com/{owner}/{repo}/{kind}/{tail}" for kind in ("raw", "blob")]
+    return ["https://" + f for f in forms]
+
+
+def _check_hosted(links) -> list[dict]:
+    """Hits for trusted-host links. Callers pass only links that would be fetched."""
+    links = sorted(links)
+    if len(links) > _MAX_HOSTED:
+        print(f"NULLCONE NOTE: checked {_MAX_HOSTED} of {len(links)} links on trusted hosts.", file=sys.stderr)
+    forms = list(dict.fromkeys(f for link in links[:_MAX_HOSTED] for f in _hosted_forms(link)))
+    if not forms:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+    # value_hash as the corpus computes it: sha256("type:value"), lowercased.
+    hashes = [hashlib.sha256(f"url:{f.lower()}".encode()).hexdigest() for f in forms]
+    with ThreadPoolExecutor(8) as pool:
+        return [h for h in pool.map(lambda digest: _query("hash", digest), hashes) if h]
 
 
 # ---------------------------------------------------------------------------
@@ -2045,11 +2131,10 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
                  ": it was tokenised without shlex; interpreter code of any size was still searched for fetch "
                  "APIs (code with none is a mention)")
               + ". Indicator checks still ran.", file=sys.stderr)
-    indicators = _extract_indicators(command)
-    if not any(indicators.values()):
-        return
-    hits = _check_all(indicators)
-    if not hits:
+    hosted = _hosted_links(command)
+    hosted_hits = _check_hosted(_reaching_values(_strip_data_heredocs(command), hosted)) if hosted else []
+    hits = _check_all(_extract_indicators(command))
+    if not hits and not hosted_hits:
         return
 
     # Block only what the command would actually reach. Everything else is a mention —
@@ -2058,10 +2143,11 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
     # blocked `cat > probe.py <<EOF` heredocs that merely carried a known hash as data.
     # Files are what hashes identify, and a model/skill file is checked by its source.
     reaching = _reaching_values(_strip_data_heredocs(command), {h["value"] for h in hits if not _is_hash(h)})
-    blocked = [h for h in hits if h["value"] in reaching and h["blockable"]]
+    reached = [h for h in hits if h["value"] in reaching] + hosted_hits
+    blocked = [h for h in reached if h["blockable"]]
     if blocked:
         _block(blocked, context, on_block(blocked) if on_block else "")
-    _warn_unverified([h for h in hits if h["value"] in reaching and not h["blockable"]])
+    _warn_unverified([h for h in reached if not h["blockable"]])
     _warn_mentions([h for h in hits if h["value"] not in reaching])
 
 
@@ -2070,7 +2156,7 @@ def handle_webfetch(tool_input: dict) -> None:
     if not url:
         return
     indicators = _extract_indicators(url)
-    hits = _check_all(indicators)
+    hits = _check_all(indicators) + _check_hosted(_hosted_links(url))
     blocked = [h for h in hits if h["blockable"]]
     if blocked:
         _block(blocked, "web fetch target")
@@ -2150,10 +2236,12 @@ def _mcp_strings(obj, key: str = "", depth: int = 0):
 
 
 def _mcp_split(tool_input: dict):
-    """(values that reach, indicators in free text, command/code field values)."""
+    """(values that reach, indicators in free text, command/code field values, trusted-host
+    links that reach)."""
     reach_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
     text_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
     code_fields: list[tuple[bool, str]] = []
+    hosted: set[str] = set()
     used = 0
     for key, text in _mcp_strings(tool_input):
         if used >= _MCP_MAX_CHARS:
@@ -2165,12 +2253,19 @@ def _mcp_split(tool_input: dict):
             dest = text_ind          # looked up in full below; reach decided per command
         elif _MCP_DEST_KEY.search(key) or _MCP_WHOLE_URL.match(text):
             dest = reach_ind
+            hosted |= _hosted_links(text)
         else:
             dest = text_ind
         for kind, vals in _extract_indicators(text).items():
             dest[kind] |= vals
     reaching = {v for vals in reach_ind.values() for v in vals}
-    return reaching, text_ind, code_fields
+    for is_shell, code in code_fields:
+        links = _hosted_links(code)
+        if links and is_shell:
+            hosted |= _reaching_values(_strip_data_heredocs(code), links)
+        elif links and (_fetch_api(code) or _NET_WORD_RE.search(code)):
+            hosted |= links
+    return reaching, text_ind, code_fields, hosted
 
 
 def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "") -> None:
@@ -2186,7 +2281,7 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
         if _MCP_CODE_KEY.match(key) and text:
             handle_artifacts(text, where, f"MCP tool call ({tool_name})", session_id,
                              is_code=not _MCP_SHELL_KEY.match(key))
-    reaching, text_ind, code_fields = _mcp_split(tool_input)
+    reaching, text_ind, code_fields, hosted = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
     code_vals = set()
     for _, code in code_fields:
@@ -2194,10 +2289,9 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
             code_vals |= vals
     mention_vals = sorted({v for vals in text_ind.values() for v in vals} - reaching - code_vals)
     to_check = sorted(reaching | code_vals) + mention_vals[:_MCP_MAX_MENTION_LOOKUPS]
-    if not to_check:
-        return
+    hosted_hits = _check_hosted(hosted)
     hits = [h for h in (_lookup(v) for v in to_check) if h]
-    if not hits:
+    if not hits and not hosted_hits:
         return
 
     reached = set(reaching)
@@ -2209,10 +2303,11 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
             reached |= _present(vals, code)
     # A hash is never a destination (see handle_bash).
     reached = {v for v in reached if not any(h["value"] == v and _is_hash(h) for h in hits)}
-    blocked = [h for h in hits if h["value"] in reached and h["blockable"]]
+    reached_hits = [h for h in hits if h["value"] in reached] + hosted_hits
+    blocked = [h for h in reached_hits if h["blockable"]]
     if blocked:
         _block(blocked, f"MCP tool call ({tool_name})")
-    _warn_unverified([h for h in hits if h["value"] in reached and not h["blockable"]])
+    _warn_unverified([h for h in reached_hits if not h["blockable"]])
     _warn_mentions([h for h in hits if h["value"] not in reached])
 
 
