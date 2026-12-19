@@ -1,0 +1,256 @@
+"""0.1.19: `npm install <malware>` and its relatives. No network: the list and the registry are stubbed."""
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import urllib.error
+
+import pytest
+
+_P = pathlib.Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "nullcone-guard.py"
+spec = importlib.util.spec_from_file_location("guard_packages", _P)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+EVIL = {"npm:evil": None, "npm:@bad/evil": None, "npm:create-evil": None, "npm:@bad/create": None, "pypi:evil-pkg": None,
+        "npm:hijacked": ["5.6.1"], "pypi:hijacked": ["2.0"], "npm:Legacy": None}
+
+
+def h(package):
+    return hashlib.sha256(f"skill:{package}".lower().encode()).hexdigest()
+
+
+class Net:
+    def __init__(self):
+        self.sent, self.asked = [], []
+        self.tier, self.severity, self.down = "community", 8, False
+        self.registry = {"hijacked": ({"5.6.0", "5.6.2"}, {"latest": "5.6.2"})}
+
+    def matches(self, hashes):
+        self.sent.append(hashes)
+        if self.down:
+            return None
+        return [{"hash": h(p), "package": p, "severity": self.severity, "confidence_tier": self.tier,
+                 "confidence_score": 0.6, "family_name": "X", "versions": v} for p, v in EVIL.items() if h(p) in hashes]
+
+    def published(self, provider, name):
+        self.asked.append((provider, name))
+        return self.registry.get(name, (set(), {}))
+
+
+@pytest.fixture
+def net(monkeypatch):
+    n = Net()
+    monkeypatch.setattr(guard, "_package_matches", n.matches)
+    monkeypatch.setattr(guard, "_published", n.published)
+    guard._NOTES.clear()
+    return n
+
+
+def run(cmd, cwd="/"):
+    guard._NOTES.clear()
+    try:
+        guard.handle_packages(cmd, str(cwd))
+    except SystemExit as e:
+        return "block" if e.code == 2 else "?"
+    return "note" if guard._NOTES else "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    "npm install evil", "npm i evil", "npm add -D evil@1.2.3", "npm install --save-dev evil@^1", "npm i -g evil",
+    "npm --prefix web install evil", "npm install react evil 2>&1 | tail -5", "cd /tmp && npm install evil",
+    "npm install @bad/evil", "npm install ok@npm:evil@1.0.0", "sudo npm i -g evil", "CI=1 npm install evil",
+    "npm install evil>/dev/null", "(npm install evil)", "npm install 'evil'", "npm install evil # needed",
+    "npx evil --flag", "npx -y evil@latest", "npx -p evil some-command", "npx --package=evil some-command",
+    "npm exec evil", "npm exec -- evil", "npm x evil", "npm create evil", "npm init evil@latest", "npm init @bad",
+    "pnpm add evil", "pnpm dlx evil", "pnpx evil", "yarn add evil", "yarn global add evil", "yarn dlx evil",
+    "bun add evil", "bunx evil", "bun x evil", "corepack pnpm add evil",
+    "bash -c 'npm install evil'", "sh -lc 'cd x; npm i evil'", "ssh box 'npm install evil'", "ssh box npm install evil",
+    "docker run --rm node:22 npm install evil", "docker exec -it web npm i evil", "docker run node sh -c 'npm i evil'",
+    "timeout 60 npm install evil", "x=$(npm install evil)", "npm test || npm install evil", "bash <<EOF\nnpm install evil\nEOF",
+    "pip install evil-pkg", "pip3 install Evil_Pkg", "pip install 'evil.pkg[extra]>=1'", "python3 -m pip install -U evil-pkg",
+    "pip install -i https://pypi.org/simple evil-pkg", "uv pip install evil-pkg", "uv add evil-pkg", "uvx evil-pkg",
+    "uvx --from evil-pkg tool", "uv tool install evil-pkg", "uv tool run evil-pkg", "uv run --with evil-pkg x.py",
+    "pipx install evil-pkg", "pipx run evil-pkg", "pipx inject app evil-pkg", "poetry add evil-pkg@^1", "pdm add evil-pkg",
+    "/usr/bin/npm install evil", "npm install Legacy",
+])
+def test_installs_of_malware_are_blocked(net, cmd):
+    assert run(cmd) == "block"
+
+
+@pytest.mark.parametrize("cmd", [
+    "npm run evil", "npm test evil", "npm view evil", "npm uninstall evil", "npm ls evil", "npm run build -- evil",
+    "echo npm install evil", "grep -r 'npm install evil' docs", "git commit -m 'block npm install evil'",
+    "gh issue create --title 'npm install evil'", "cat > note.md <<'EOF'\nnpm install evil\nEOF",
+    "npm install ./evil", "npm install ../evil", "npm install evil/repo", "npm install git+https://x.example/evil.git",
+    "npm install evil.tgz", "npm install $EVIL", "npm install --registry evil react", "npm install react -w evil",
+    "npm install legacy", "pip install react", "pip uninstall evil-pkg", "pip install ./evil-pkg", "pip show evil-pkg",
+    "pip install 'ok @ https://x.example/evil-pkg.whl'", "python3 evil.py npm install evil", "npmx install evil",
+    "my-npm install evil", "apt install npm evil", "uv run evil-pkg", "pip install --target evil-pkg requests",
+    "npx @scope", "npm", "yarn evil", "pnpm evil",
+    "npx tsc -p evil", "npx serve -p evil", "npx prettier evil", "npm exec tsc -- -p evil", "npx ls npm install evil",
+    "uvx ruff check evil-pkg", "uv run app.py --with evil-pkg", "uv tool run ruff --from evil-pkg", "pipx run black evil-pkg",
+])
+def test_everything_else_is_allowed(net, cmd):
+    assert run(cmd) == "allow"
+
+
+def test_hijacked_release_only_blocks_when_it_would_be_installed(net):
+    assert run("npm install hijacked@5.6.1") == "block" and not net.asked       # named exactly: no registry
+    assert run("npm install hijacked@5.6.2") == "allow" and not net.asked
+    assert run("npm install hijacked") == "allow"                               # 5.6.1 was taken down
+    assert run("npm install 'hijacked@^5'") == "allow"
+    net.registry["hijacked"] = ({"5.6.0", "5.6.1"}, {"latest": "5.6.1", "old": "5.6.0"})
+    assert run("npm install hijacked") == "block" and "hijacked@5.6.1" in guard_err(net, "npm install hijacked")
+    assert run("npm install hijacked@old") == "allow"
+    assert run("npm install 'hijacked@^5'") == "block" and run("npm install hijacked@~5.5") == "allow"
+    assert run("npm install 'hijacked@>=5 <6'") == "note" and "Pin another version" in guard._NOTES[0]
+    net.registry["hijacked"] = None
+    assert run("npm install hijacked") == "note"
+    net.registry["hijacked"] = ({"2.0"}, {"latest": "2.0"})
+    assert run("pip install hijacked==2.0") == "block" and run("pip install hijacked==1.9") == "allow"
+    assert run("pip install hijacked") == "block"
+
+
+def test_a_name_npm_took_down_is_called_a_typo(net):
+    net.registry["hijacked"] = ({"0.0.1-security"}, {"latest": "0.0.1-security"})
+    assert run("npm install hijacked") == "note" and "typo" in guard._NOTES[0]
+
+
+@pytest.mark.parametrize("spec,want", [
+    ("^1.0.0", "1.9.0"), ("^1.2", "1.9.0"), ("~1.2.0", "1.2.9"), ("1.2", "1.2.9"), ("1.x", "1.9.0"), ("1", "1.9.0"),
+    ("^0.2.3", "0.2.5"), ("^0.0.3", "0.0.3"), (">=1.0.0", "2.0.0"), ("*", "2.0.0"), ("^9", ""), ("^2.0.0", "2.0.0"),
+    (">=1 <2", None), ("1.0.0 || 2.0.0", None), ("beta", None)])
+def test_npm_ranges(spec, want):
+    have = {"0.0.3", "0.0.4", "0.2.3", "0.2.5", "0.3.0", "1.0.0", "1.2.9", "1.9.0", "2.0.0", "2.1.0", "3.0.0-rc.1"}
+    assert guard._npm_pick(spec, have, "2.0.0") == want
+
+
+def guard_err(net, cmd):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf), pytest.raises(SystemExit):
+        guard.handle_packages(cmd, "/")
+    return buf.getvalue()
+
+
+def test_the_registry_never_hears_an_unlisted_name(net):
+    run("npm install @mycorp/secret-billing evil")
+    assert net.asked == []
+    assert net.sent and all(len(x) == 64 for x in net.sent[0])
+    assert "secret-billing" not in json.dumps(net.sent)
+
+
+def test_tier_severity_and_outage(net):
+    net.tier = "unverified"
+    assert run("npm install evil") == "note"
+    net.tier, net.severity = "community", 3                 # token-farming spam, not malware
+    assert run("npm install evil") == "allow"
+    net.severity, net.down = 8, True
+    assert run("npm install evil") == "note" and "not checked" in guard._NOTES[0]
+
+
+LOCKS = {
+    "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {
+        "": {"name": "evil"}, "node_modules/react": {"version": "19.0.0"},
+        "node_modules/react/node_modules/hijacked": {"version": "5.6.1"},
+        "packages/evil": {"version": "1.0.0"}, "node_modules/evil": {"resolved": "packages/evil", "link": True}}}),
+    "npm-shrinkwrap.json": json.dumps({"lockfileVersion": 1, "dependencies": {
+        "react": {"version": "19.0.0", "dependencies": {"hijacked": {"version": "5.6.1"}}}}}),
+    "yarn.lock": '# yarn lockfile v1\n\n"@a/b@^1.0.0":\n  version "1.0.0"\n\nhijacked@^5.0.0, hijacked@^5.6.0:\n  version "5.6.1"\n',
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n\npackages:\n\n  '@a/b@1.0.0':\n    resolution: {}\n\n  hijacked@5.6.1(react@19.0.0):\n    resolution: {}\n",
+}
+
+
+@pytest.mark.parametrize("lock,cmd", [
+    ("package-lock.json", "npm install"), ("package-lock.json", "npm ci"), ("package-lock.json", "npm i react"),
+    ("npm-shrinkwrap.json", "npm ci"), ("yarn.lock", "yarn"), ("yarn.lock", "yarn install --frozen-lockfile"),
+    ("pnpm-lock.yaml", "pnpm i"), ("pnpm-lock.yaml", "pnpm install --frozen-lockfile")])
+def test_a_poisoned_lockfile_stops_a_bare_install(net, tmp_path, lock, cmd):
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "^19"}}')
+    (tmp_path / lock).write_text(LOCKS[lock])
+    (tmp_path / "src").mkdir()
+    assert run(cmd, tmp_path) == "block"
+    assert run(cmd, tmp_path / "src") == "block"
+    assert run(f"cd {tmp_path} && {cmd}") == "block"
+    assert run(f"if ! {cmd}; then echo no; fi", tmp_path) == "block"
+    assert run("npm run build", tmp_path) == "allow"
+    assert run(f"docker run node {cmd}", tmp_path) == "allow"          # another machine's project
+    (tmp_path / lock).write_text(LOCKS[lock].replace("5.6.1", "5.6.2"))
+    assert run(cmd, tmp_path) == "allow"
+    assert len(net.sent[-1]) >= 2                                       # in one request
+
+
+def test_package_json_without_a_lockfile(net, tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "dependencies": {"react": "^19", "local": "file:../evil", "ws": "workspace:*"}, "devDependencies": {"evil": "*"}}))
+    assert run("npm install", tmp_path) == "block" and run("bun install", tmp_path) == "block"
+    assert run("npm install -g react", tmp_path) == "allow"
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[]", '{"packages": []}', '{"packages": {"node_modules/a": 1}}',
+                                 '{"dependencies": [1]}', "null"])
+def test_broken_project_files_never_crash(net, tmp_path, bad):
+    (tmp_path / "package.json").write_text(bad)
+    (tmp_path / "package-lock.json").write_text(bad)
+    assert run("npm ci", tmp_path) in ("allow", "note")
+    assert run("npm install evil", tmp_path) == "block"
+
+
+def test_requirements_files(net, tmp_path):
+    (tmp_path / "base.txt").write_text("# evil-pkg\nrequests==2.0  # fine\nEvil_Pkg==1.0 \\\n  --hash=sha256:ab\n")
+    (tmp_path / "requirements.txt").write_text("-r base.txt\n-e .\n")
+    assert run("pip install -r requirements.txt", tmp_path) == "block"
+    assert run("pip install -rrequirements.txt", tmp_path) == "block"
+    assert run("uv pip sync requirements.txt", tmp_path) == "block"
+    (tmp_path / "base.txt").write_text("# evil-pkg\nrequests\n")
+    assert run("pip install -r requirements.txt", tmp_path) == "allow"
+
+
+def test_npx_of_a_tool_the_project_has_is_not_a_download(net, tmp_path):
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "node_modules" / ".bin" / "evil").write_text("")
+    assert run("npx evil", tmp_path) == "allow"
+    assert run("npx -p evil x", tmp_path) == "block" and run("pnpm dlx evil", tmp_path) == "block"
+
+
+def test_bash_and_mcp_both_reach_it(net, monkeypatch):
+    with pytest.raises(SystemExit):
+        guard.handle_bash({"command": "npm install evil"}, cwd="/")
+    with pytest.raises(SystemExit):
+        guard.handle_mcp("mcp__shell__run", {"command": "npm install evil"}, "/")
+
+
+def test_registry_replies(monkeypatch):
+    import io
+
+    def answer(x):
+        def urlopen(req, timeout):
+            if isinstance(x, Exception):
+                raise x
+            return io.BytesIO(json.dumps(x).encode())
+        monkeypatch.setattr(guard.urllib.request, "urlopen", urlopen)
+    answer({"versions": {"1.0.0": {}}, "dist-tags": {"latest": "1.0.0"}})
+    assert guard._published("npm", "@a/b") == ({"1.0.0"}, {"latest": "1.0.0"})
+    answer({"releases": {"1.0": [{}], "0.9": []}, "info": {"version": "1.0"}})
+    assert guard._published("pypi", "a") == ({"1.0"}, {"latest": "1.0"})
+    answer(urllib.error.HTTPError("u", 404, "", {}, io.BytesIO(b"")))
+    assert guard._published("npm", "a") == (set(), {})
+    for e in (TimeoutError(), urllib.error.HTTPError("u", 500, "", {}, io.BytesIO(b""))):
+        answer(e)
+        assert guard._published("npm", "a") is None
+
+
+def test_big_lockfile_and_big_command_stay_fast(net, tmp_path):
+    import time
+    (tmp_path / "package.json").write_text("{}")
+    (tmp_path / "package-lock.json").write_text(json.dumps({"packages": {
+        f"node_modules/p{i}": {"version": "1.0.0", "integrity": "x" * 90} for i in range(20000)}}))
+    t = time.time()
+    assert run("npm ci", tmp_path) == "note"                            # over the cap, and says so
+    assert run("npm install evil", tmp_path) == "block"                 # the named one survives it
+    assert run("npm install " + "a " * 200_000) in ("allow", "note")
+    assert run("cat <<'EOF'\n" + "npm install evil\n" * 50_000 + "EOF") == "allow"
+    assert time.time() - t < 12

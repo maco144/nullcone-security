@@ -11,6 +11,7 @@ Architecture:
   - UserPromptSubmit hook scans prompts for injection + enriches with threat context
   - Fail-open: if DB is unreachable, everything is allowed (never blocks your work)
   - Lookups are HTTPS requests to nullcone.ai that carry a SHA-256 hash, never the value
+  - Package installs: npm/PyPI are asked only about packages already on the public malware list
 
 Exit codes:
   0 — allow; any notes go to Claude as JSON on stdout (_deliver_notes)
@@ -2314,6 +2315,550 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
 
 
 # ---------------------------------------------------------------------------
+# Package installs (0.1.19)
+# ---------------------------------------------------------------------------
+#
+# WHY: `npm install <typosquat>` names no address, so nothing above looked it up, while Nullcone
+# listed hundreds of thousands of malicious npm and PyPI packages (OpenSSF malicious-packages).
+#
+#   - Named packages, and what the project's lockfile or package.json would bring in: a fresh clone
+#     plus a bare `npm install` is how a poisoned dependency usually arrives.
+#   - Only name hashes leave, all in ONE request (a lockfile holds thousands of names). The reply
+#     lists the bad versions; comparing versions happens here.
+#   - Many entries are one bad release of a good package (chalk 5.6.1). `npm install chalk` is fine
+#     once that release is gone, so for those the public registry is asked what would be installed.
+#     The registry only ever hears a name that is already on the public malware list, never a
+#     private package's.
+#   - Nothing is run. npm and pip are never called, and project files are only read.
+
+_PKG_HINT_RE = re.compile(r"(?<![\w.-])(?:npm|npx|pnpm|pnpx|yarn|bunx?|pip[\d.]*|pipx|uvx?|poetry|pdm|pipenv)(?![\w-])")
+_NPM_LIKE = frozenset({"npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg", "bun", "bunx"})
+_PY_LIKE = frozenset({"uv", "uvx", "pipx", "poetry", "pdm", "pipenv"})
+
+_NPM_ADD = frozenset({"install", "i", "add", "a", "in", "ins", "inst", "insta", "instal", "isnt", "isnta",
+                      "isntal", "isntall", "install-test", "it"})
+_NPM_PROJECT = frozenset({"ci", "clean-install", "ic", "install-clean", "isntall-clean", "install-ci-test", "cit",
+                          "update", "up", "upgrade", "udpate"})
+_NPM_EXEC = frozenset({"exec", "x", "dlx"})
+_NPM_CREATE = frozenset({"init", "create", "innit"})
+# Flags whose value is the next word. Missing one costs a lookup of a word that is not a package.
+_NPM_VALUE_FLAGS = frozenset({
+    "--registry", "--prefix", "-C", "--dir", "--cwd", "-w", "--workspace", "--filter", "-F", "--tag", "--omit",
+    "--include", "--only", "--loglevel", "--cache", "--userconfig", "--globalconfig", "--otp", "--before",
+    "--install-strategy", "--script-shell", "--node-options", "--cpu", "--os", "--libc", "--store-dir",
+    "--modules-dir", "--cache-folder", "--modules-folder", "--network-timeout", "--reporter", "-c", "--call",
+    "--backend", "--config", "--allow-build"})
+_NPM_DIR_FLAGS = frozenset({"--prefix", "-C", "--dir", "--cwd"})
+_PY_VALUE_OPTS = _PIP_PATH_FLAGS | frozenset({
+    "--platform", "--implementation", "--abi", "--only-binary", "--no-binary", "--progress-bar", "--proxy",
+    "--timeout", "--retries", "--trusted-host", "--cert", "--client-cert", "--upgrade-strategy", "--user-agent",
+    "--config-settings", "-C", "--global-option", "--group", "-G", "--extra", "-E", "--index", "--default-index",
+    "--directory", "--project", "--source", "--suffix", "--pip-args", "--exclude-newer", "--resolution",
+    "--prerelease", "--index-strategy", "--link-mode", "--keyring-provider", "--bounds", "--optional", "--package"})
+
+_NPM_NAME_RE = re.compile(r"(?:@[A-Za-z0-9~_.-]+/)?[A-Za-z0-9~_][A-Za-z0-9~_.-]*")
+_PY_REQ_RE = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)", re.S)
+_NPM_EXACT_RE = re.compile(r"[=v]*(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)")
+_REDIRECT_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<)&?(.*)$", re.S)
+
+_PKG_MAX = 5000                    # the API's limit per request
+_PKG_MAX_FILE = 32 << 20
+_PKG_MAX_RESOLVE = 20
+_PKG_REGISTRY_MAX = 16 << 20
+
+
+class _Install:
+    """What one command would install: {(provider, name): {spec: where it was named}}."""
+
+    def __init__(self):
+        self.wanted: dict[tuple[str, str], dict[Optional[str], str]] = {}
+        self.unread: list[str] = []
+
+    def add(self, provider: str, name: str, spec: Optional[str], where: str) -> None:
+        self.wanted.setdefault((provider, name), {}).setdefault(spec or None, where)
+
+    def npm(self, text: str, where: str) -> None:
+        """One npm package argument or dependency: name, name@spec, alias@npm:name@spec."""
+        if "@npm:" in text:
+            text = text.split("@npm:", 1)[1]
+        elif text.startswith("npm:"):
+            text = text[4:]
+        if ">" in text and "@" not in text[1:text.index(">")]:
+            text = text[:text.index(">")]                               # npm i pkg>/dev/null
+        at = text.rfind("@")
+        name, spec = (text[:at], text[at + 1:]) if at > 0 else (text, None)
+        # A URL, path, git or user/repo reference is not a registry package.
+        if _NPM_NAME_RE.fullmatch(name) and not (spec and (":" in spec or "/" in spec)) \
+                and not name.endswith((".tgz", ".tar.gz")):
+            self.add("npm", name, spec, where)
+
+    def py(self, text: str, where: str) -> None:
+        """One Python requirement: name, name[extra]==1.0, name>=1; uvx/poetry's name@1.0."""
+        m = _PY_REQ_RE.fullmatch(text.split(";", 1)[0].strip())
+        if not m or text.endswith(_PKG_ARCHIVE):
+            return
+        spec = m.group(2).strip()
+        if spec.startswith("@"):
+            spec = spec[1:].strip()
+            if ":" in spec or "/" in spec:
+                return                                                  # name @ https://…
+            spec = "==" + spec if spec[:1].isdigit() else None if spec == "latest" else spec
+        elif spec and spec[0] not in "=<>!~(":
+            return
+        self.add("pypi", re.sub(r"[-_.]+", "-", m.group(1)).lower(), spec, where)
+
+
+def _exact_version(provider: str, spec: Optional[str]) -> Optional[str]:
+    if not spec:
+        return None
+    if provider == "npm":
+        m = _NPM_EXACT_RE.fullmatch(spec.strip())
+        return m.group(1).split("+", 1)[0] if m else None
+    m = re.fullmatch(r"={2,3}\s*v?([0-9][0-9A-Za-z.!+_-]*)", spec.strip())
+    return m.group(1).lower() if m else None
+
+
+def _read_project_file(inst: _Install, path: str) -> Optional[str]:
+    try:
+        if not os.path.isfile(path):
+            return None
+        if os.path.getsize(path) > _PKG_MAX_FILE:
+            inst.unread.append(path)
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        inst.unread.append(path)
+        return None
+
+
+_PNPM_PKG_RE = re.compile(r"(?m)^  ['\"]?/?((?:@[^@/\s'\"]+/)?[^@/\s'\"(]+)[@/](\d[^\s:'\"(]*)[^\n]*:")
+_YARN_PKG_RE = re.compile(r"(?m)^\"?((?:@[^@/\s\"]+/)?[^@\s\",]+)@([^\n]*):\n  version:? \"?([^\s\"]+)")
+
+
+def _lock_packages(text: str, name: str):
+    """(package, version) for every registry package in an npm, pnpm or yarn lockfile."""
+    if name == "pnpm-lock.yaml":
+        yield from _PNPM_PKG_RE.findall(text)
+    elif name == "yarn.lock":
+        for pkg, desc, ver in _YARN_PKG_RE.findall(text):
+            alias = re.match(r"npm:((?:@[^@/\s\"]+/)?[^@/\s\",]+)@", desc)
+            yield (alias.group(1) if alias else pkg), ver
+    else:
+        data = json.loads(text)
+        for key, p in (data.get("packages") or {}).items():
+            if isinstance(p, dict) and "node_modules/" in key and not p.get("link"):
+                yield p.get("name") or key.rsplit("node_modules/", 1)[1], p.get("version")
+        stack = [] if data.get("packages") else [data.get("dependencies")]
+        while stack:                                                    # lockfile version 1
+            for pkg, p in (stack.pop() or {}).items():
+                if isinstance(p, dict):
+                    ver = str(p.get("version") or "")
+                    if ver.startswith("npm:"):
+                        pkg, _, ver = ver[4:].rpartition("@")
+                    yield pkg, ver
+                    stack.append(p.get("dependencies"))
+
+
+_LOCKS = {"pnpm": ("pnpm-lock.yaml",), "yarn": ("yarn.lock",), "bun": ("yarn.lock",),
+          "npm": ("npm-shrinkwrap.json", "package-lock.json")}
+
+
+def _add_npm_project(inst: _Install, cwd: str, manager: str) -> None:
+    """The dependencies an install in cwd would bring in: the lockfile, plus package.json."""
+    d = os.path.abspath(cwd)
+    for _ in range(12):
+        if _isfile(os.path.join(d, "package.json")):
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            return
+        d = up
+    else:
+        return
+    root, lock = d, None
+    for depth in range(6):                                              # a workspace's lockfile sits higher up
+        lock = next((p for p in (os.path.join(root, n) for n in _LOCKS.get(manager, ())) if _isfile(p)), None)
+        if lock or os.path.dirname(root) == root:
+            break
+        root = os.path.dirname(root)
+        if not _isfile(os.path.join(root, "package.json")) and depth > 2:
+            break
+    locked = set()
+    if lock:
+        text = _read_project_file(inst, lock)
+        try:
+            for pkg, ver in _lock_packages(text or "", os.path.basename(lock)) if text else ():
+                if ver and _NPM_NAME_RE.fullmatch(pkg) and _exact_version("npm", ver):
+                    inst.add("npm", pkg, ver, os.path.basename(lock))
+                    locked.add(pkg)
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            inst.unread.append(lock)
+    text = _read_project_file(inst, os.path.join(d, "package.json"))
+    try:
+        data = json.loads(text) if text else {}
+        for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+            for pkg, spec in (data.get(group) or {}).items():
+                if pkg not in locked and isinstance(spec, str):
+                    inst.npm(f"{pkg}@{spec}" if spec.strip() else pkg, "package.json")
+    except (ValueError, AttributeError, TypeError, RecursionError):
+        inst.unread.append(os.path.join(d, "package.json"))
+
+
+def _split_args(args: list[str], value_flags, stop: int = 0) -> tuple[list[str], list[tuple[str, str]]]:
+    """(plain arguments, [(flag, value)]), without shell redirections and comments. With `stop`, ends
+    at that many plain arguments: in `npx tsc -p x.json` the -p is tsc's."""
+    plain: list[str] = []
+    flags: list[tuple[str, str]] = []
+    k = 0
+    while k < len(args):
+        a = args[k]
+        k += 1
+        m = _REDIRECT_RE.match(a)
+        if m:
+            k += not m.group(1)
+        elif a.startswith("#"):
+            break
+        elif a.startswith("-") and len(a) > 1:
+            flag, eq, val = a.partition("=")
+            if eq:
+                flags.append((flag, val))
+            elif a in value_flags and k < len(args):
+                flags.append((a, args[k]))
+                k += 1
+            else:
+                flags.append((a, ""))
+        else:
+            plain.append(a.rstrip(")}"))
+            if len(plain) == stop:
+                break
+    return [p for p in plain if p], flags
+
+
+def _local_bin(cwd: str, name: str) -> bool:
+    d = os.path.abspath(cwd)
+    for _ in range(12):
+        if "/" not in name and os.path.lexists(os.path.join(d, "node_modules", ".bin", name)):
+            return True
+        d = os.path.dirname(d)
+    return False
+
+
+def _npm_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool) -> None:
+    runner = mgr in ("npx", "pnpx", "bunx")
+    value_flags = _NPM_VALUE_FLAGS | {"-p", "--package"}
+    if not runner:
+        head, _ = _split_args(args, _NPM_VALUE_FLAGS)
+        runner = bool(head) and head[0] in _NPM_EXEC and not (mgr == "yarn" and head[0] == "x")
+    plain, flags = _split_args(args, value_flags if runner else _NPM_VALUE_FLAGS,
+                               0 if not runner else 1 if mgr in ("npx", "pnpx", "bunx") else 2)
+    if runner:
+        named = [v for f, v in flags if f in ("-p", "--package") and v]
+        rest = plain if mgr in ("npx", "pnpx", "bunx") else plain[1:]
+        if not named and rest and mgr in ("npx", "npm", "bunx", "bun") and local and _local_bin(cwd, rest[0]):
+            return                                                      # runs the project's own copy
+        for pkg in named or rest[:1]:
+            inst.npm(pkg, "")
+        return
+    sub = plain[0] if plain else ""
+    rest = plain[1:]
+    everywhere = any(f in ("-g", "--global") for f, _ in flags)
+    if mgr == "yarn" and sub == "global":
+        sub, rest, everywhere = (rest[0] if rest else ""), rest[1:], True
+    if sub in _NPM_CREATE:
+        if rest and not rest[0].startswith("."):
+            m = re.fullmatch(r"(@[^/@]+)?(?:(?:^|/)([^@/]+))?(@.*)?", rest[0])
+            if m and (m.group(1) or m.group(2)):
+                scope, tail, ver = m.groups()
+                name = f"create-{tail}" if tail else "create"
+                inst.npm((f"{scope}/" if scope else "") + name + (ver or ""), "")
+        return
+    if sub in _NPM_ADD:
+        for pkg in rest:
+            inst.npm(pkg, "")
+    elif sub not in _NPM_PROJECT and not (mgr == "yarn" and not sub):
+        return
+    if local and not everywhere:
+        where = next((v for f, v in flags if f in _NPM_DIR_FLAGS and v), None)
+        d = _resolve(cwd, where) if where else cwd
+        if d and _isdir(d):
+            _add_npm_project(inst, d, mgr)
+
+
+def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> None:
+    text = _read_project_file(inst, path) if path else None
+    for line in (text or "").replace("\\\n", " ").splitlines():
+        line = re.sub(r"(?:^|\s)#.*", "", line).strip()
+        m = re.match(r"(?:-r|--requirement)[\s=]*(\S+)", line)
+        if m and depth < 3:
+            _add_requirements(inst, _resolve(os.path.dirname(path), m.group(1)), depth + 1)
+        elif line and not line.startswith("-"):
+            inst.py(re.split(r"\s--", line, maxsplit=1)[0], os.path.basename(path))
+
+
+def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool) -> None:
+    value_flags = _PY_VALUE_OPTS | {"--with", "--from", "--spec"}
+    if mgr == "uvx" or mgr in ("uv", "pipx"):
+        value_flags = value_flags - {"-c"}
+    first, _ = _split_args(args, value_flags, 2)
+    stop = 1 if mgr == "uvx" else 3 if first == ["tool", "run"] else 2 if first[:1] == ["run"] else 0
+    plain, flags = _split_args(args, value_flags, stop)                 # the rest is the tool's own
+    for f, v in flags:
+        if f in ("--with", "--from", "--spec") and mgr in ("uv", "uvx", "pipx"):
+            for one in v.split(","):
+                inst.py(one, "")
+    source = any(f in ("--from", "--spec") for f, _ in flags)
+    if mgr == "uvx":
+        if not source and plain:
+            inst.py(plain[0], "")
+        return
+    if mgr == "uv" and plain[:1] in (["pip"], ["tool"]):
+        plain = plain[1:]
+    sub, rest = (plain[0], plain[1:]) if plain else ("", [])
+    if sub in ("run", "x") and mgr in ("uv", "pipx"):
+        # `uv run script.py` runs project code; `uv tool run X` and `pipx run X` fetch X
+        if rest and not source and (mgr == "pipx" or args[:1] == ["tool"]):
+            inst.py(rest[0], "")
+        return
+    if sub not in ("install", "add", "download", "wheel", "inject", "sync", "upgrade"):
+        return
+    if sub != "sync":                                                   # uv pip sync FILE, poetry sync
+        for pkg in rest[1:] if sub == "inject" else rest:
+            inst.py(pkg, "")
+    if local:
+        files = [v for f, v in flags if f in ("-r", "--requirement", "--requirements") and v]
+        files += [f[2:] for f, _ in flags if f.startswith("-r") and len(f) > 2]     # -rrequirements.txt
+        files += rest if sub == "sync" and mgr == "uv" else []
+        for f in files:
+            _add_requirements(inst, _resolve(cwd, f))
+
+
+def _package_walk(inst: _Install, command: str, cwd: str, local: bool = True, depth: int = 0) -> None:
+    """Find package-manager calls the command would run. `local` is False inside a container or over
+    ssh, where the project files on this machine are not the ones installed."""
+    if not command or depth > _MAX_DEPTH or not _PKG_HINT_RE.search(command):
+        return
+    try:
+        text, bodies = _split_heredocs(command)
+        segs = _segments(text)
+    except _TooComplex:
+        return                                                          # handle_bash says so
+    for seg in segs if segs is not None else [s for s in _SEGMENT_RE.split(text) if s.strip()]:
+        body = "\n".join(bodies[int(k)] for k in re.findall(r"__NCHEREDOC(\d+)__", seg))
+        toks = [t for t in _qtokens(re.sub(r"__NCHEREDOC\d+__", "", seg)) if t]
+        if toks:
+            toks[0] = toks[0].lstrip("({")
+        toks = [t for t in toks if t]
+        while toks and toks[0] in ("if", "elif", "while", "until", "!"):
+            toks = toks[1:]
+        i = _head_index(toks)
+        if i < 0:
+            continue
+        head = os.path.basename(toks[i]).lower()
+        if head in ("cd", "pushd"):
+            arg = next((t for t in toks[i + 1:] if not t.startswith("-")), None)
+            nd = os.path.expanduser("~") if arg is None else _resolve(cwd, arg)
+            if _isdir(nd):
+                cwd = nd
+            continue
+        if head in _SHELLS:
+            code = next((toks[k + 1] for k in range(i + 1, len(toks) - 1)
+                         if re.fullmatch(r"-[a-z]*c[a-z]*", toks[k])), None)
+            _package_walk(inst, code if code is not None else body, cwd, local, depth + 1)
+            continue
+        if head in _REMOTE_WRAPPERS:
+            _package_walk(inst, " ".join(toks[i + 2:]) or body, cwd, False, depth + 1)
+            continue
+        if head in _INERT_COMMANDS or head in _MENTION_COMMANDS or head in ("git", "man", "which", "type"):
+            continue
+        for k in range(i, len(toks)):
+            name = re.sub(r"\.(?:cmd|exe)$", "", os.path.basename(toks[k]).lower())
+            args, here = toks[k + 1:], local and k == i
+            if k > i and toks[k - 1].startswith("-") and toks[k - 1] not in ("-it", "-i", "-t", "--", "-m", "-y"):
+                continue                                                # a flag's value, not a command
+            if _PY_RE.match(name) and args[:1] == ["-m"] and len(args) > 1:
+                name, args = args[1], args[2:]
+            if name == "corepack" and args:
+                name, args = args[0].split("@", 1)[0], args[1:]
+            if name in _NPM_LIKE:
+                _npm_install(inst, "yarn" if name == "yarnpkg" else name, args, cwd, here)
+            elif name in _PY_LIKE or _PIP_RE.match(name):
+                _py_install(inst, "pip" if _PIP_RE.match(name) else name, args, cwd, here)
+            elif name in _SHELLS and k > i:                             # docker run img sh -c '…'
+                _package_walk(inst, shlex.join(toks[k:]), cwd, False, depth + 1)
+            else:
+                if k == i and _INTERP_RE.match(name):
+                    break                                               # a script and its own arguments
+                continue
+            break
+
+
+def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
+    """Listed packages among these name hashes; None when the list could not be reached."""
+    req = urllib.request.Request(
+        f"{_API_URL}/v1/packages/check", data=json.dumps({"hashes": hashes}).encode(), method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "nullcone-claude-code-plugin/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            got = json.loads(resp.read()).get("matches")
+        return got if isinstance(got, list) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _published(provider: str, name: str) -> Optional[tuple[set, dict]]:
+    """(versions on the public registry, {tag: version}); empty when the package is gone, None when
+    the registry did not answer."""
+    if provider == "npm":
+        url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@")
+        headers = {"Accept": "application/vnd.npm.install-v1+json"}
+    else:
+        url, headers = f"https://pypi.org/pypi/{urllib.parse.quote(name, safe='')}/json", {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=4) as resp:
+            data = json.loads(resp.read(_PKG_REGISTRY_MAX))
+        if provider == "npm":
+            return set(data.get("versions") or {}), dict(data.get("dist-tags") or {})
+        return ({v for v, files in (data.get("releases") or {}).items() if files},
+                {"latest": (data.get("info") or {}).get("version")})
+    except urllib.error.HTTPError as e:
+        return (set(), {}) if e.code in (404, 410) else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+_NPM_RANGE_RE = re.compile(r"(\^|~|>=)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?")
+
+
+def _npm_pick(spec: str, versions: set, latest: Optional[str]) -> Optional[str]:
+    """The version npm would install for a simple range (^1.2.3, ~1.2, >=1, 1.x, *); "" when none
+    fits; None when the range is not one of those."""
+    spec = spec.strip()
+    if spec in ("*", "x", ""):
+        return latest
+    m = _NPM_RANGE_RE.fullmatch(spec)
+    if not m:
+        return None
+    op = m.group(1)
+    given = [int(p) for p in m.groups()[1:] if p and p.isdigit()]
+    low = tuple(given + [0] * (3 - len(given)))
+    if op == "^":
+        keep = next((i + 1 for i, n in enumerate(given) if n), len(given))   # ^0.2.3 keeps 0.2
+    else:
+        keep = 0 if op == ">=" else min(len(given), 2) if op == "~" else len(given)
+    fits = {}
+    for v in versions:
+        if re.fullmatch(r"\d+\.\d+\.\d+", v):                            # ranges skip prereleases
+            t = tuple(map(int, v.split(".")))
+            if t >= low and t[:keep] == low[:keep]:
+                fits[t] = v
+    if latest in fits.values():
+        return latest
+    return fits[max(fits)] if fits else ""
+
+
+def _judge_package(provider: str, name: str, specs: dict, match: dict) -> list[tuple[str, str, str]]:
+    """[(verdict, what, why)] for one listed package; verdict is "block" or "note"."""
+    bad = match.get("versions")
+    if bad is None:
+        where = next(iter(specs.values()))
+        return [("block", f"{provider}:{name}", "every version is malicious" + (f" (in {where})" if where else ""))]
+    bad, out, open_specs = {str(v).lower() for v in bad}, [], {}
+    for spec, where in specs.items():
+        exact = _exact_version(provider, spec)
+        if exact is None:
+            open_specs[spec] = where
+        elif exact.lower() in bad:
+            out.append(("block", f"{provider}:{name}@{exact}",
+                        "this version is malicious" + (f" (in {where})" if where else "")))
+    if not open_specs:
+        return out
+    got = _published(provider, name)
+    if got is None:
+        return out + [("note", f"{provider}:{name}", "some versions are malicious, and the registry did not say "
+                       "which one would be installed. Check before installing")]
+    live = {v for v in got[0] if v.lower() in bad}
+    if provider == "npm" and re.search(r"-security(?:\.\d+)?$", got[1].get("latest") or ""):
+        out.append(("note", f"npm:{name}", "npm removed this package because it was malware and left an empty "
+                    "placeholder. The name is probably a typo"))
+    for spec, where in open_specs.items() if live else ():
+        tag = got[1].get(spec or "latest")
+        if not tag and provider == "npm":
+            tag = _npm_pick(spec, got[0], got[1].get("latest"))
+        tail = f" (in {where})" if where else ""
+        if tag and tag.lower() in bad:
+            out.append(("block", f"{provider}:{name}@{tag}",
+                        f"this is the version that would be installed, and it is malicious{tail}"))
+        elif tag is None:                                               # a range we cannot resolve
+            shown = ", ".join(sorted(live)[:5])
+            out.append(("note", f"{provider}:{name}", f"\"{spec}\" may install a malicious version "
+                        f"({shown}){tail}. Pin another version"))
+    return out
+
+
+def handle_packages(command: str, cwd: str, context: str = "bash command", on_block=None) -> None:
+    """Block an install of a known-malicious npm or PyPI package."""
+    if not _PKG_HINT_RE.search(command):
+        return
+    inst = _Install()
+    spent = _SHLEX_SPENT[0]
+    try:
+        _package_walk(inst, command, cwd if cwd and _isdir(cwd) else os.getcwd())
+    finally:
+        _SHLEX_SPENT[0] = spent                                         # a second reading of the same text
+    if inst.unread:
+        _note("NULLCONE NOTE: could not read " + ", ".join(dict.fromkeys(inst.unread))
+              + ", so its packages were not checked.")
+    if not inst.wanted:
+        return
+    # Packages named in the command first: they must survive the cap.
+    order = sorted(inst.wanted, key=lambda k: all(inst.wanted[k].values()))
+    if len(order) > _PKG_MAX:
+        _note(f"NULLCONE NOTE: checked {_PKG_MAX} of {len(order)} packages in this install.")
+    by_hash: dict[str, list[tuple[str, str]]] = {}
+    for key in order[:_PKG_MAX]:
+        by_hash.setdefault(_value_hash("skill", ":".join(key)), []).append(key)
+    matches = _package_matches(list(by_hash))
+    if matches is None:
+        _note("NULLCONE NOTE: the malicious-package list could not be reached, so this install was not checked.")
+        return
+    todo = []
+    for m in matches:
+        if not isinstance(m, dict) or m.get("severity", 0) < _MIN_BLOCK_SEVERITY:
+            continue
+        for provider, name in by_hash.get(m.get("hash"), ()):
+            if m.get("package") == f"{provider}:{name}":                # npm names can differ only in case
+                todo.append((provider, name, inst.wanted[(provider, name)], m))
+    if not todo:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:
+        verdicts = list(pool.map(lambda t: _judge_package(*t), todo[:_PKG_MAX_RESOLVE]))
+    blocked, notes = [], [f"{len(todo) - _PKG_MAX_RESOLVE} more listed packages were not judged"] \
+        if len(todo) > _PKG_MAX_RESOLVE else []
+    for (_, _, _, m), found in zip(todo, verdicts):
+        tier = m.get("confidence_tier") or "unknown"
+        for verdict, what, why in found:
+            if verdict == "block" and tier in _BLOCK_TIERS:
+                blocked.append({"value": what, "listed": what, "ioc_type": "skill", "severity": m["severity"],
+                                "family": m.get("family_name") or "unknown", "tags": [why],
+                                "confidence_score": m.get("confidence_score"), "confidence_tier": tier})
+            else:
+                notes.append(f"{what}: {why}")
+    if blocked:
+        lines = [f"NULLCONE BLOCK: known-malicious package(s) in {context}:"]
+        lines += [f"  {h['value']}: {h['tags'][0]}. Severity {h['severity']}/10" for h in blocked]
+        lines += [f"  Also: {n}" for n in notes]
+        lines.append("\nBLOCKED by Nullcone (https://nullcone.ai). Check the name for a typo, or pick another package "
+                     "or version. If this is intended (security research), the user can run it in their own terminal.")
+        extra = on_block(blocked) if on_block else ""
+        print(_redact("\n".join(lines + ([extra] if extra else []))), file=sys.stderr)
+        sys.exit(2)
+    if notes:
+        _note("NULLCONE NOTE: this install names listed packages:\n  " + "\n  ".join(notes))
+
+
+# ---------------------------------------------------------------------------
 # Hook handlers
 # ---------------------------------------------------------------------------
 
@@ -2331,6 +2876,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
     handle_artifacts(command, cwd, context, session_id)
     handle_model_fetch(command, context, on_block)
+    handle_packages(command, cwd, context, on_block)
     if _COMPLEX[0] or len(command) > _SHLEX_MAX or _SHLEX_SPENT[0] > _SHLEX_TOTAL - _SHLEX_MAX:
         _note(f"NULLCONE NOTE: command too large to analyse fully ({len(command)} bytes)"
               + (": too many shell operators / quotes to segment, so model-download and reach checks failed "
@@ -2488,6 +3034,8 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
         if _MCP_CODE_KEY.match(key) and text:
             handle_artifacts(text, where, f"MCP tool call ({tool_name})", session_id,
                              is_code=not _MCP_SHELL_KEY.match(key))
+            if _MCP_SHELL_KEY.match(key):
+                handle_packages(text, where, f"MCP tool call ({tool_name})")
     reaching, text_ind, code_fields, hosted = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
     code_vals = set()

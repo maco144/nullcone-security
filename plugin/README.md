@@ -13,6 +13,7 @@ There is no account, no API key and nothing to install besides Python 3.9 or lat
 | When Claude is about to | The plugin |
 |---|---|
 | Run a shell command, or a skill runs one while loading | Looks up the addresses, links and AI models the command would contact. Blocks known threats. |
+| Install npm or Python packages | Checks every package named, and everything in the project's lockfile. Blocks known malware. |
 | Load a pickle, a compiled Python file or a git folder | Scans it on your machine, without running it. Blocks it if it carries hidden code. |
 | Fetch a web page | Looks up the address. Blocks known threats. |
 | Call another MCP tool | Does the same checks on the addresses and commands passed to the tool. |
@@ -26,7 +27,8 @@ A command that only mentions a listed address, such as searching a log for it, i
 1. **Check an address.** "Is 91.92.242.30 a known threat?" Claude looks it up and reports its severity, malware family and how well confirmed it is.
 2. **Get a briefing.** `/nullcone:threat-brief` summarises the most serious threats seen recently, including those aimed at AI agents.
 3. **Sort out an alert.** `/nullcone:triage-alert Outbound connection to 91.92.242.30 from build-server-2` gives a verdict, the evidence and what to do next.
-4. **See a block.** Ask Claude to run `curl http://91.92.242.30/`. The address is a real, listed malware server, so the plugin stops the command before it connects.
+4. **Stop a bad package.** Ask Claude to run `npm install json2stringfy`. It is a listed malicious package with a name close to a real one, so the plugin stops the install.
+5. **See a block.** Ask Claude to run `curl http://91.92.242.30/`. The address is a real, listed malware server, so the plugin stops the command before it connects.
 
 `/nullcone:analyze-ioc` looks at one suspicious item in more depth, and the `security-analyst` agent reviews code and settings for risky addresses.
 
@@ -43,9 +45,10 @@ A command that only mentions a listed address, such as searching a log for it, i
 
 ## What leaves your machine
 
-The plugin contacts one host, `nullcone.ai`, over HTTPS.
+The plugin contacts `nullcone.ai` over HTTPS, and in one case the public npm or PyPI registry.
 
 - **Automatic checks** send one SHA-256 hash for each address, link, file hash or model name. The readable value is not sent, and neither are your commands, files or prompts. A login written into a link is removed before hashing. Anyone can hash a well-known address and compare, so a hash does not hide a value that is easy to guess.
+- **Package installs** send the SHA-256 hash of each package name, for the packages in the command and in the project's lockfile, `package.json` or requirements file. Versions are compared on your machine. If a package is on the list for only some of its versions, the plugin asks `registry.npmjs.org` or `pypi.org` which version would be installed. The registries are never asked about a package that is not already on the public list, so private names are not sent to them.
 - **The tools above** send the value you ask about in readable form. Reports made with `submit_ioc` are public.
 - **Sharing blocked skills** is off unless you set `NULLCONE_TELEMETRY=1`. Then, when a skill is blocked for contacting a known threat, the plugin reports the SHA-256 hash of the skill file and the listed threat. It does not send the skill's name, location or content.
 
@@ -56,11 +59,11 @@ File scans happen on your machine. The plugin keeps a small file in your tempora
 ## What it does not catch
 
 - Threats nobody has listed yet. No match does not mean safe.
-- Packages installed by name. `npm install some-package` is not looked up; ask Claude to check `npm:some-package` first.
+- Some package sources: `bun.lock`, `uv.lock` and `poetry.lock`, packages installed from a URL or git, and dependencies that are not in a lockfile yet. npm, pnpm and yarn lockfiles are read.
 - Addresses a script builds or contacts while it runs. The plugin reads the command, and not everything the command goes on to do.
 - Files a script loads by itself, such as `python train.py` calling `torch.load`.
 - Very large commands and files. The plugin says which ones it did not check.
-- Anything while `nullcone.ai` cannot be reached. Lookups then let commands through, so an outage never stops your work. File scans still run.
+- Anything while `nullcone.ai` cannot be reached. Lookups then let commands through, so an outage never stops your work. For a package install, Claude is told it was not checked. File scans still run.
 
 ## Settings
 

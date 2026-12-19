@@ -320,6 +320,7 @@ def test_pip_install_malicious_local_package_blocks(monkeypatch, capsys, tmp_pat
 
 
 def test_plain_pypi_install_is_silent(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(guard, "_package_matches", lambda hashes: [])
     code, err = run(monkeypatch, capsys, "pip install requests", tmp_path)
     assert code == 0 and err == ""
 
