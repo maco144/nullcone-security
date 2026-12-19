@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-VERSION = "0.1.22"
+VERSION = "0.1.23"
 _API_URL = os.getenv("NULLCONE_API_URL", "https://nullcone.ai/api").rstrip("/")
 _PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _USERINFO = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/?#]*@", re.I)

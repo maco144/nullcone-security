@@ -20,6 +20,7 @@ Exit codes:
 from __future__ import annotations
 
 import ast
+import configparser
 import glob
 import hashlib
 import itertools
@@ -33,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -2333,7 +2335,7 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
 #     private package's.
 #   - Nothing is run. npm and pip are never called, and project files are only read.
 
-_PKG_HINT_RE = re.compile(r"(?<![\w.-])(?:npm|npx|pnpm|pnpx|yarn|bunx?|pip[\d.]*|pipx|uvx?|poetry|pdm|pipenv)(?![\w-])")
+_PKG_HINT_RE = re.compile(r"(?<![\w.-])(?:npm|npx|pnpm|pnpx|yarn|bunx?|pip[\d.]*|pipx|uvx?|poetry|pdm|pipenv|setup\.py)(?![\w-])")
 _NPM_LIKE = frozenset({"npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg", "bun", "bunx"})
 _PY_LIKE = frozenset({"uv", "uvx", "pipx", "poetry", "pdm", "pipenv"})
 
@@ -2644,7 +2646,7 @@ def _npm_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: boo
 
 
 def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> None:
-    if path and os.path.basename(path) == "pyproject.toml":             # uv pip install -r pyproject.toml
+    if path and os.path.basename(path) in _PY_MANIFESTS:                # uv pip install -r pyproject.toml
         return _add_py_manifest(inst, path)
     text = _read_project_file(inst, path) if path else None
     for line in (text or "").replace("\\\n", " ").splitlines():
@@ -2722,6 +2724,8 @@ def _manifest_requirements(text: str, pipfile: bool) -> list[str]:
                 or section in ("project.optional-dependencies", "dependency-groups", "tool.pdm.dev-dependencies") \
                 or (section, key) == ("project", "optional-dependencies"):
             lists += _toml_strings(value if key == "optional-dependencies" else re.sub(r"\{[^{}]*\}", "", value))
+        elif (section + "." + key).startswith(("tool.setuptools.dynamic.dependencies", "tool.setuptools.dynamic.optional-")):
+            lists += ["-r " + f for f in _toml_strings(value)]          # { file = ["requirements.txt"] }
         elif (section + ".").startswith("tool.uv.sources."):            # x = { git = … }, x.workspace = true
             if _NOT_INDEX_RE.search(f"{key} = {value}"):
                 elsewhere.add(norm((section + "." + key).split(".")[3]))
@@ -2746,14 +2750,211 @@ def _manifest_requirements(text: str, pipfile: bool) -> list[str]:
     return [r for r in lists if norm(re.split(r"[^\w.-]", r.strip(), maxsplit=1)[0]) not in elsewhere | {own}]
 
 
+def _setup_cfg_requirements(text: str) -> list[str]:
+    cfg = configparser.RawConfigParser(strict=False, empty_lines_in_values=True)
+    cfg.read_string(text)
+    out = []
+    for section, keys in (("options", ("install_requires", "setup_requires", "tests_require")),
+                          ("options.extras_require", None)):
+        for key, value in cfg.items(section) if cfg.has_section(section) else ():
+            if keys is None or key.replace("-", "_") in keys:
+                if value.strip().startswith("file:"):
+                    out += ["-r " + f.strip() for f in value.strip()[5:].split(",")]
+                else:
+                    out += value.splitlines()
+    return _without_self(out, cfg.get("metadata", "name", fallback=""))
+
+
+def _without_self(reqs: list[str], own: str) -> list[str]:
+    """Without `shop[dev]` inside shop's own extras."""
+    own = re.sub(r"[-_.]+", "-", own.strip()).lower()
+    return [r for r in reqs if re.sub(r"[-_.]+", "-", re.split(r"[^\w.-]", r.strip(), maxsplit=1)[0]).lower() != own
+            or not own]
+
+
+class _SetupPy:
+    """The requirements a setup.py passes to setup(). It is parsed, never run: lists, variables, + and
+    .append() are followed, and a list read from a file becomes "-r file". `unclear` is set when a
+    list is computed some other way."""
+
+    def __init__(self, text: str):
+        self.out: list[str] = []
+        self.unclear = False
+        self.values: dict[str, list] = {}                               # what each name is ever given
+        self.seen: set[int] = set()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")                             # "invalid escape sequence" in old files
+            tree = ast.parse(text)
+        calls, own = [], ""
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    self._given(t, n.value)
+            elif isinstance(n, (ast.For, ast.comprehension)):           # for line in f: reqs.append(line)
+                self._given(n.target, n.iter)
+            elif isinstance(n, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and n.value:
+                self._given(n.target, n.value)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.values.setdefault(n.name, []).append(n)
+            elif isinstance(n, ast.withitem) and n.optional_vars:
+                self._given(n.optional_vars, n.context_expr)
+            elif isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Attribute) and f.attr in ("append", "extend", "insert", "update") and n.args:
+                    self._given(f.value, n.args[-1])
+                if (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")) == "setup":
+                    calls.append(n)
+        for call in calls:
+            for kw in call.keywords:
+                if kw.arg is None:                                      # setup(**config)
+                    for d in self._dicts(kw.value):
+                        own = self._keys(zip(d.keys, d.values)) or own
+                else:
+                    own = self._key(kw.arg, kw.value) or own
+        # config["install_requires"] = [...], later passed as setup(**config)
+        for name, vals in self.values.items():
+            if name.startswith("[") and calls:
+                for v in vals:
+                    self._key(name[1:], v)
+        self.out = _without_self(self.out, own)
+
+    def _given(self, target, value) -> None:
+        if isinstance(target, ast.Subscript):
+            key = getattr(target.slice, "value", target.slice)          # 3.8 wraps it in ast.Index
+            key = key.value if isinstance(key, ast.Constant) else key
+            if isinstance(key, str):
+                self.values.setdefault("[" + key, []).append(value)
+            target = target.value
+        if isinstance(target, ast.Name):
+            self.values.setdefault(target.id, []).append(value)
+
+    def _dicts(self, node):
+        if isinstance(node, ast.Dict):
+            return [node]
+        made = self.values.get(getattr(getattr(node, "func", None), "id", ""), ())
+        if any(isinstance(v, ast.FunctionDef) for v in made):           # setup(**read_requirements())
+            return [d for v in made for d in ast.walk(v) if isinstance(d, ast.Dict)]
+        if isinstance(node, ast.Call):                                  # dict(install_requires=[...])
+            return [ast.Dict([ast.Constant(k.arg) for k in node.keywords], [k.value for k in node.keywords])]
+        return [v for v in self.values.get(getattr(node, "id", ""), ()) if isinstance(v, ast.Dict)] \
+            + [d for v in self.values.get(getattr(node, "id", ""), ()) if isinstance(v, ast.Call) for d in self._dicts(v)]
+
+    def _keys(self, pairs) -> str:
+        own = ""
+        for k, v in pairs:
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                own = self._key(k.value, v) or own
+        return own
+
+    def _key(self, key: str, value) -> str:
+        if key == "name" and isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return value.value
+        if key in ("install_requires", "setup_requires", "tests_require", "extras_require"):
+            self._read(value)
+        return ""
+
+    def _read(self, node) -> None:
+        if node is None or id(node) in self.seen:
+            return
+        self.seen.add(id(node))
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                self.out += node.value.splitlines()
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for e in node.elts:
+                self._read(e)
+        elif isinstance(node, ast.Dict):
+            for v in node.values:
+                self._read(v)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.BitOr)):
+            self._read(node.left)
+            self._read(node.right)
+        elif isinstance(node, (ast.IfExp, ast.BoolOp)):
+            for v in node.values if isinstance(node, ast.BoolOp) else (node.body, node.orelse):
+                self._read(v)
+        elif isinstance(node, (ast.Starred, ast.Subscript)):
+            self._read(node.value)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            for g in node.generators:
+                self._read(g.iter)
+        elif isinstance(node, ast.JoinedStr) and isinstance(node.values[0] if node.values else None, ast.Constant):
+            self.out.append(node.values[0].value.rstrip("=<>!~ "))      # f"core=={version}": the name at least
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant):
+            self.out.append(str(node.left.value).split("%", 1)[0].rstrip("=<>!~ "))
+        elif isinstance(node, ast.Name) and node.id in self.values:
+            for v in self.values[node.id]:
+                self._read(v)
+        else:
+            f = node.func if isinstance(node, ast.Call) else None
+            if isinstance(f, ast.Name) and f.id in ("list", "set", "sorted", "tuple", "dict", "sum", "str", "filter", "map"):
+                for e in list(node.args[f.id in ("filter", "map"):]) + [k.value for k in node.keywords]:
+                    self._read(e)
+            elif isinstance(f, ast.Attribute) and f.attr in ("split", "splitlines", "strip", "copy", "values") \
+                    and isinstance(f.value, (ast.Constant, ast.Name)) and not self._files(f.value, set()):
+                before = len(self.out)
+                self._read(f.value)
+                if f.attr == "split" and not node.args:
+                    self.out[before:] = " ".join(self.out[before:]).split()
+            else:
+                files = self._files(node, set())
+                self.out += ["-r " + p for p in files]
+                returned = [r.value for v in self.values.get(getattr(f, "id", ""), ()) if isinstance(v, ast.FunctionDef)
+                            for r in ast.walk(v) if isinstance(r, ast.Return) and r.value]
+                for r in returned if not files else ():
+                    self._read(r)
+                self.unclear |= not files and not returned
+
+    def _files(self, node, seen: set) -> list[str]:
+        """Names of requirements files an expression, or the functions and variables it uses, mentions."""
+        out: list[str] = []
+        for n in ast.walk(node):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 200 \
+                    and re.search(r"\S\.(?:txt|in|pip)$", n.value):
+                out.append(n.value)
+            elif isinstance(n, ast.Name) and n.id not in seen:
+                seen.add(n.id)
+                for v in self.values.get(n.id, ()):
+                    out += self._files(v, seen)
+        return list(dict.fromkeys(out))
+
+
+_PY_MANIFESTS = ("pyproject.toml", "setup.cfg", "setup.py")
+
+
 def _add_py_manifest(inst: _Install, path: str, skip=frozenset(), upgrade=frozenset()) -> None:
-    found = _Install()
-    base = os.path.basename(path)
-    for req in _manifest_requirements(_read_project_file(inst, path) or "", base == "Pipfile"):
-        found.py(req, base)
+    """What one pyproject.toml, setup.cfg, setup.py or Pipfile asks an index for."""
+    text = _read_project_file(inst, path)
+    if not text:
+        return
+    found, base = _Install(), os.path.basename(path)
+    try:
+        if base == "setup.py":
+            if len(text) > 1 << 20:
+                raise ValueError("too large to parse")
+            setup = _SetupPy(text)
+            reqs = setup.out
+            if setup.unclear:
+                inst.unread.append(path)
+        else:
+            reqs = _setup_cfg_requirements(text) if base == "setup.cfg" else _manifest_requirements(text, base == "Pipfile")
+    except (SyntaxError, ValueError, RecursionError, MemoryError, configparser.Error):
+        inst.unread.append(path)
+        return
+    for req in reqs:
+        req = req.strip()
+        if req.startswith("-r "):
+            _add_requirements(found, _resolve(os.path.dirname(path), req[3:]))
+        elif req and not req.startswith("#"):
+            found.py(req.split(" #", 1)[0], base)
+    inst.unread += found.unread
     for (provider, name), specs in found.wanted.items():
-        for spec in specs if name not in skip else ():
-            inst.add(provider, name, None if upgrade is True or name in upgrade else spec, base)
+        for spec, where in specs.items() if name not in skip else ():
+            inst.add(provider, name, None if upgrade is True or name in upgrade else spec, where)
+
+
+def _add_py_dir(inst: _Install, d: str, skip=frozenset(), upgrade=frozenset()) -> None:
+    for name in _PY_MANIFESTS:
+        _add_py_manifest(inst, os.path.join(d, name), skip, upgrade)
 
 
 def _find_up(cwd: str, name: str) -> Optional[str]:
@@ -2799,7 +3000,10 @@ def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade,
         if name not in replaced:
             inst.py(pkg if upgrade is True or name in upgrade else f"{pkg}=={ver}", lock_name)
     if manifest:
-        _add_py_manifest(inst, manifest, locked, upgrade)
+        if lock_name == "Pipfile.lock":
+            _add_py_manifest(inst, manifest, locked, upgrade)
+        else:
+            _add_py_dir(inst, os.path.dirname(manifest), locked, upgrade)
 
 
 # Subcommands that install what the project's lockfile holds, and the flags that name the project.
@@ -2866,9 +3070,9 @@ def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool
             inst.py(pkg, "")
     if local:
         for pkg in rest if sub != "sync" else ():                       # pip install -e '.[dev]'
-            d = _resolve(cwd, re.sub(r"\[[^\]]*\]$", "", pkg)) if re.match(r"[./~]", pkg) else None
-            if d and _isfile(os.path.join(d, "pyproject.toml")):
-                _add_py_manifest(inst, os.path.join(d, "pyproject.toml"))
+            d = _resolve(cwd, re.sub(r"\[[^\]]*\]$", "", pkg)) if re.match(r"[.~]|[^:@]*/", pkg) else None
+            if d and _isdir(d):
+                _add_py_dir(inst, d)
         files = [v for f, v in flags if f in ("-r", "--requirement", "--requirements") and v]
         files += [f[2:] for f, _ in flags if f.startswith("-r") and len(f) > 2]     # -rrequirements.txt
         files += rest if sub == "sync" and mgr == "uv" else []
@@ -2919,6 +3123,11 @@ def _package_walk(inst: _Install, command: str, cwd: str, local: bool = True, de
             args, here = toks[k + 1:], local and k == i
             if k > i and toks[k - 1].startswith("-") and toks[k - 1] not in ("-it", "-i", "-t", "--", "-m", "-y"):
                 continue                                                # a flag's value, not a command
+            if here and _PY_RE.match(name) and args and os.path.basename(args[0]) == "setup.py" \
+                    and {"install", "develop"} & set(args):
+                d = os.path.dirname(_resolve(cwd, args[0]) or "")
+                if _isdir(d):
+                    _add_py_dir(inst, d)
             if _PY_RE.match(name) and args[:1] == ["-m"] and len(args) > 1:
                 name, args = args[1], args[2:]
             if name == "corepack" and args:

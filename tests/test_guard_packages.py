@@ -352,6 +352,72 @@ def test_odd_pyproject_never_crashes_or_hangs(net, tmp_path):
     assert time.time() - t < 10
 
 
+SETUP_PY = [
+    ("setup(name='shop', install_requires=['evil-pkg'])", "block"),
+    ("setuptools.setup(install_requires='requests\\nevil-pkg>=1')", "block"),
+    ("REQ = ['requests']\nREQ += ['evil-pkg']\nsetup(install_requires=REQ)", "block"),
+    ("REQ = ['requests']\nif sys.version_info < (3,):\n    REQ.append('evil-pkg')\nsetup(install_requires=REQ)", "block"),
+    ("setup(install_requires=['requests'] + ['hijacked==2.0'])", "block"),
+    ("setup(install_requires=['hijacked==1.9', 'evil-pkg @ https://x.example/a.whl'])", "allow"),
+    ("extras = {'dev': ['evil-pkg']}\nextras['all'] = sum(extras.values(), [])\nsetup(extras_require=extras)", "block"),
+    ("setup(extras_require=dict(dev=['evil-pkg']))", "block"),
+    ("kw = dict(name='x', setup_requires=['evil-pkg'])\nsetup(**kw)", "block"),
+    ("kw = {'name': 'x'}\nkw['install_requires'] = ['evil-pkg']\nsetup(**kw)", "block"),
+    ("setup(name='evil-pkg', extras_require={'all': ['evil-pkg[dev]']})", "allow"),
+    ("setup(name='x', keywords=['evil-pkg'], packages=['evil-pkg'], description='evil-pkg')", "allow"),
+    ("other(install_requires=['evil-pkg'])", "allow"),
+    ("setup(install_requires=open('reqs.txt').read().splitlines())", "block"),
+    ("with open(os.path.join(here, 'reqs.txt')) as f:\n    r = f.read().split('\\n')\nsetup(install_requires=r)", "block"),
+    ("def load(p):\n    return [l for l in open(p)]\nsetup(install_requires=load('reqs.txt'))", "block"),
+    ("def load():\n    with open('reqs.txt') as f:\n        return list(f)\nsetup(install_requires=load())", "block"),
+    ("r = []\nwith open('reqs.txt') as f:\n    for line in f:\n        r.append(line)\nsetup(install_requires=r)", "block"),
+    ("def deps():\n    x = ['evil-pkg']\n    return x\nsetup(install_requires=deps())", "block"),
+    ("def deps():\n    return {'install_requires': ['evil-pkg']}\nsetup(**deps())", "block"),
+    ("setup(install_requires=[r.strip() for r in ['evil-pkg ']])", "block"), ("setup(install_requires=[f'evil-pkg=={v}'])", "block"),
+    ("e = {'a': ['evil-pkg']}\ne['all'] = {p for g in e.values() for p in g}\nsetup(extras_require=e)", "block"),
+    ("setup(install_requires=['evil-pkg==%s' % v])", "block"),
+    ("setup(install_requires=load_from_somewhere())", "note"), ("print 'python 2'\nsetup()", "note"), ("setup(", "note"),
+    ("R = R2\nR2 = R\nsetup(install_requires=R)", "allow"), ("x = '\\d'\nsetup()", "allow"), ("", "allow"),
+]
+
+
+@pytest.mark.parametrize("code,want", SETUP_PY)
+def test_setup_py_is_read_but_never_run(net, tmp_path, code, want, recwarn):
+    (tmp_path / "setup.py").write_text(f"open({str(tmp_path / 'RAN')!r}, 'w')\n" + code)
+    (tmp_path / "reqs.txt").write_text("requests\nevil-pkg==1.0  # x\n")
+    for cmd in ("pip install .", "pip install -e '.[dev]'", "python3 setup.py develop", "python setup.py install --user"):
+        assert run(cmd, tmp_path) == want, cmd
+    assert run(f"pip install {tmp_path.name}/", tmp_path.parent) == want
+    for cmd in ("python setup.py --version", "python setup.py sdist", "pip install requests", "cat setup.py"):
+        assert run(cmd, tmp_path) == "allow", cmd
+    assert not (tmp_path / "RAN").exists() and not recwarn.list
+
+
+@pytest.mark.parametrize("cfg,want", [
+    ("[options]\ninstall_requires =\n    requests>=1,<2\n    # evil-pkg\n    evil-pkg; python_version > '3'\n", "block"),
+    ("[options]\ninstall_requires = evil-pkg>=1,<2\n", "block"), ("[options]\ninstall-requires = evil-pkg\n", "block"),
+    ("[options.extras_require]\ndev =\n  hijacked==2.0\n", "block"), ("[options]\ninstall_requires = file: reqs.txt\n", "block"),
+    ("[metadata]\nname = evil-pkg\n[options.extras_require]\nall = evil-pkg[dev]\n", "allow"),
+    ("[flake8]\nignore = evil-pkg\n[options]\npackages = evil-pkg\n", "allow"), ("[bdist_wheel]\nx = %(nope)s\n", "allow"),
+    ("no section", "note")])
+def test_setup_cfg(net, tmp_path, cfg, want):
+    (tmp_path / "setup.cfg").write_text(cfg)
+    (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    (tmp_path / "reqs.txt").write_text("evil-pkg\n")
+    assert run("pip install -e .", tmp_path) == want and run("uv pip install -r setup.cfg", tmp_path) == want
+
+
+def test_setuptools_dynamic_dependencies(net, tmp_path):
+    (tmp_path / "reqs.txt").write_text("evil-pkg\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\ndynamic = ["dependencies"]\n'
+                                             '[tool.setuptools.dynamic]\ndependencies = { file = ["reqs.txt"] }\n')
+    assert run("uv sync", tmp_path) == "block" and run("pip install .", tmp_path) == "block"
+    (tmp_path / "reqs.txt").write_text("requests\n")
+    (tmp_path / "setup.py").write_text("setup(install_requires=['evil-pkg'])")
+    assert run("uv sync", tmp_path) == "block"
+    (tmp_path / "uv.lock").write_text('[[package]]\nname = "evil-pkg"\nversion = "1"\nsource = { path = "x" }\n')
+
+
 def test_uv_run_is_checked_only_when_it_would_install(net, tmp_path):
     (tmp_path / "uv.lock").write_text(PY_LOCKS["uv.lock"])
     site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages"
