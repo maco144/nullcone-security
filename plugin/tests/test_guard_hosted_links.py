@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location(
 )
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
+guard._TLDS |= {"example"}      # these tests' hosts; a bare name needs a real ending (0.1.17)
 
 RAW = "https://raw.githubusercontent.com/Evil-Owner/x/v1/assets/p.exe"
 REPO = "https://github.com/evil-owner/bad"
