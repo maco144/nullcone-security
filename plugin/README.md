@@ -59,7 +59,7 @@ File scans happen on your machine. The plugin keeps a small file in your tempora
 ## What it does not catch
 
 - Threats nobody has listed yet. No match does not mean safe.
-- Some package sources: packages installed from a URL or git, dependencies that are not in a lockfile yet, bun's old binary `bun.lockb`, and the lockfiles of pdm and pipenv. The lockfiles of npm, pnpm, yarn, bun, uv and poetry are read.
+- Some package sources: packages installed from a URL or git, dependencies that are not in a lockfile yet, and bun's old binary `bun.lockb`. The lockfiles of npm, pnpm, yarn, bun, uv, poetry, pdm and pipenv are read.
 - Addresses a script builds or contacts while it runs. The plugin reads the command, and not everything the command goes on to do.
 - Files a script loads by itself, such as `python train.py` calling `torch.load`.
 - Very large commands and files. The plugin says which ones it did not check.

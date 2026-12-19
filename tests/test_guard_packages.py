@@ -216,13 +216,24 @@ PY_LOCKS = {
     "poetry.lock": '# generated\n\n[[package]]\nname = "evil-pkg"\nversion = "1.0"\nfiles = []\n\n[package.dependencies]\n'
                    'a = "*"\n\n[package.source]\ntype = "git"\nurl = "https://x.example"\n\n[[package]]\nname = "Hijacked"\n'
                    'version = "2.0"\nfiles = [\n    {file = "a.whl", hash = "sha256:ab"},\n]\n\n[package.source]\n'
-                   'type = "legacy"\nurl = "https://pypi.example"\nreference = "x"\n\n[metadata]\nlock-version = "2.1"\n'}
+                   'type = "legacy"\nurl = "https://pypi.example"\nreference = "x"\n\n[metadata]\nlock-version = "2.1"\n',
+    "pdm.lock": '# generated\n\n[metadata]\ngroups = ["default"]\n\n[[metadata.targets]]\nrequires_python = ">=3.9"\n\n'
+                '[[package]]\nname = "evil-pkg"\nversion = "1.0"\ngit = "https://x.example/a.git"\nrevision = "ab"\n\n'
+                '[[package]]\nname = "evil-pkg"\nversion = "1.1"\neditable = true\npath = "./sub"\n\n'
+                '[[package]]\nname = "hijacked"\nversion = "2.0"\nsummary = "x"\ngroups = ["default"]\n'
+                'files = [\n    {file = "a.whl", hash = "sha256:ab"},\n]\n',
+    "Pipfile.lock": json.dumps({"_meta": {"hash": {"sha256": "ab"}, "sources": [{"name": "pypi"}]}, "default": {
+        "evil-pkg": {"git": "https://x.example/a.git", "ref": "ab"}, "evil_pkg": {"path": "./x", "version": "==1.0"}},
+        "develop": {"hijacked": {"hashes": ["sha256:ab"], "index": "pypi", "version": "==2.0"}}}, indent=4)}
 
 
 @pytest.mark.parametrize("lock,cmds", [
     ("uv.lock", ("uv sync", "uv sync --frozen --extra dev", "uv run pytest", "uv run -p 3.12 pytest", "uv add requests",
                  "python3 -m uv sync")),
-    ("poetry.lock", ("poetry install", "poetry install --no-root --with dev", "poetry sync", "poetry add requests"))])
+    ("poetry.lock", ("poetry install", "poetry install --no-root --with dev", "poetry sync", "poetry add requests")),
+    ("pdm.lock", ("pdm install", "pdm install --prod -G docs", "pdm sync --clean", "pdm add -dG test requests")),
+    ("Pipfile.lock", ("pipenv install", "pipenv install --dev --deploy", "pipenv sync", "pipenv install requests",
+                      "pipenv install --ignore-pipfile", "python3 -m pipenv sync"))])
 def test_python_lockfiles(net, tmp_path, lock, cmds):
     net.registry["hijacked"] = ({"1.9", "2.1"}, {"latest": "2.1"})
     (tmp_path / lock).write_text(PY_LOCKS[lock])
@@ -230,16 +241,31 @@ def test_python_lockfiles(net, tmp_path, lock, cmds):
     for cmd in cmds:
         assert run(cmd, tmp_path) == "block", cmd
         assert run(cmd, tmp_path / "src") == "block", cmd
-    mgr = lock.split(".")[0]
-    assert run(f"{cmds[0]} --directory {tmp_path}") == "block"
-    assert run(f"{mgr} add hijacked==2.1", tmp_path) == "allow"         # the fix
-    assert run("uv sync --upgrade" if mgr == "uv" else "poetry update", tmp_path) == "allow"
-    assert run("uv sync -P hijacked" if mgr == "uv" else "poetry update hijacked", tmp_path) == "allow"
+    mgr = cmds[0].split()[0]
+    if mgr != "pipenv":
+        assert run(f"{cmds[0]} {'-p' if mgr == 'pdm' else '--directory'} {tmp_path}") == "block"
+    assert run(f"{mgr} {'install' if mgr == 'pipenv' else 'add'} hijacked==2.1", tmp_path) == "allow"       # the fix
+    assert run("uv sync --upgrade" if mgr == "uv" else f"{mgr} update", tmp_path) == "allow"
+    assert run("uv sync -P hijacked" if mgr == "uv" else f"{mgr} update hijacked", tmp_path) == "allow"
     for other in ("uv pip install requests", "uv tool install ruff", "uvx ruff", "uv run --no-project x.py", "uv lock",
-                  "uv run --no-sync x", "poetry run pytest", "poetry show", f"docker run img {cmds[0]}"):
+                  "uv run --no-sync x", "poetry run pytest", "poetry show", "pdm run test", "pdm list", "pipenv run test",
+                  "pipenv graph", "pipenv shell", "pip install requests", f"docker run img {cmds[0]}"):
         assert run(other, tmp_path) == "allow", other
-    (tmp_path / lock).write_text(PY_LOCKS[lock].replace('"2.0"', '"2.1"'))
+    (tmp_path / lock).write_text(PY_LOCKS[lock].replace('2.0"', '2.1"'))
     assert run(cmds[0], tmp_path) == "allow"                            # and neither evil-pkg is from an index
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[]", "null", '{"default": []}', '{"default": {"a": 1}}', "\\0"])
+def test_a_broken_pipfile_lock_says_it_was_not_read(net, tmp_path, bad):
+    (tmp_path / "Pipfile.lock").write_text(bad)
+    assert run("pipenv sync", tmp_path) == "note" and "Pipfile.lock" in guard._NOTES[0]
+    assert run("pipenv install evil-pkg", tmp_path) == "block"
+
+
+def test_pdm_other_lockfile(net, tmp_path):
+    (tmp_path / "pdm.lock").write_text("")
+    (tmp_path / "pdm.win.lock").write_text(PY_LOCKS["pdm.lock"])
+    assert run("pdm sync", tmp_path) == "allow" and run("pdm sync -L pdm.win.lock", tmp_path) == "block"
 
 
 def test_uv_run_is_checked_only_when_it_would_install(net, tmp_path):

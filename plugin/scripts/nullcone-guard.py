@@ -2446,11 +2446,13 @@ def _toml_field(table: str, key: str) -> Optional[str]:
 
 
 def _py_lock_packages(text: str):
-    """(package, version) for every index package in a uv.lock or poetry.lock. Read with patterns:
+    """(package, version) for every index package in a uv, poetry or pdm lockfile. Read with patterns:
     Python has no TOML reader before 3.11."""
     for block in re.split(r"(?m)^\[\[package\]\]\s*$", text)[1:]:
         table, _, rest = block.partition("\n[")
-        # uv: source = { git = "…" }; poetry: [package.source] type = "git". Not from an index.
+        # Not from an index. uv: source = { git = "…" }; pdm: git = "…"; poetry: [package.source] type = "git".
+        if re.search(r"(?m)^(?:git|url|path|editable)\s*=", table):
+            continue
         if re.search(r"(?m)^source\s*=\s*\{\s*(?:git|url|path|directory|editable|virtual)\b", table):
             continue
         source = re.search(r"(?m)^\[package\.source\]\s*$([^\[]*)", "[" + rest)
@@ -2459,6 +2461,14 @@ def _py_lock_packages(text: str):
         name, version = _toml_field(table, "name"), _toml_field(table, "version")
         if name and version:
             yield name, version
+
+
+def _pipfile_lock_packages(text: str):
+    """(package, version) for every index package in a Pipfile.lock: {"default": {"x": {"version": "==1"}}}."""
+    for group, packages in json.loads(text).items():
+        for name, p in packages.items() if group != "_meta" else ():
+            if str(p.get("version") or "").startswith("==") and not any(k in p for k in ("git", "path", "file")):
+                yield name, p["version"].lstrip("=")
 
 
 def _lock_packages(text: str, name: str):
@@ -2642,7 +2652,7 @@ def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> No
 
 
 def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade, only_if_stale: bool) -> None:
-    """The packages in the project's uv.lock or poetry.lock. `upgrade` is True, or the names to move."""
+    """The packages in the project's Python lockfile. `upgrade` is True, or the names to move."""
     d = os.path.abspath(cwd)
     for _ in range(12):
         lock = os.path.join(d, lock_name)
@@ -2664,19 +2674,35 @@ def _add_py_project(inst: _Install, cwd: str, lock_name: str, replaced, upgrade,
                 return
         except OSError:
             pass
-    for pkg, ver in _py_lock_packages(_read_project_file(inst, lock) or ""):
+    text = _read_project_file(inst, lock)
+    try:
+        found = list((_pipfile_lock_packages if lock_name == "Pipfile.lock" else _py_lock_packages)(text)) if text else []
+    except (ValueError, AttributeError, TypeError, RecursionError):
+        inst.unread.append(lock)
+        return
+    for pkg, ver in found:
         name = re.sub(r"[-_.]+", "-", pkg).lower()
         if name not in replaced:
             inst.py(pkg if upgrade is True or name in upgrade else f"{pkg}=={ver}", lock_name)
+
+
+# Subcommands that install what the project's lockfile holds, and the flags that name the project.
+_PY_PROJECT = {
+    "uv": ("uv.lock", {"sync", "add", "run"}, {"--directory", "--project"}),
+    "poetry": ("poetry.lock", {"install", "sync", "add", "update"}, {"-C", "--directory", "-P", "--project"}),
+    "pdm": ("pdm.lock", {"install", "sync", "add", "update"}, {"-p", "--project"}),
+    "pipenv": ("Pipfile.lock", {"install", "sync", "update"}, set()),
+}
 
 
 def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool) -> None:
     value_flags = _PY_VALUE_OPTS | {"--with", "--from", "--spec"}
     if mgr == "uvx" or mgr in ("uv", "pipx"):
         value_flags = value_flags - {"-c"}
-    if mgr in ("uv", "poetry"):
+    if mgr in _PY_PROJECT:
         value_flags = value_flags | {"-P", "-p", "--python", "--upgrade-package", "--no-group", "--only-group",
-                                     "--no-extra", "--no-install-package", "--env-file", "--without", "--only"}
+                                     "--no-extra", "--no-install-package", "--env-file", "--without", "--only",
+                                     "--categories", "--pypi-mirror", "--extra-pip-args", "-L", "--lockfile", "--venv"}
     first, _ = _split_args(args, value_flags, 2)
     stop = 1 if mgr == "uvx" else 3 if first == ["tool", "run"] else 2 if first[:1] == ["run"] else 0
     plain, flags = _split_args(args, value_flags, stop)                 # the rest is the tool's own
@@ -2689,27 +2715,29 @@ def _py_install(inst: _Install, mgr: str, args: list[str], cwd: str, local: bool
         if not source and plain:
             inst.py(plain[0], "")
         return
-    project = mgr in ("uv", "poetry")
+    project = mgr in _PY_PROJECT
     if mgr == "uv" and plain[:1] in (["pip"], ["tool"]):
         plain, project = plain[1:], False
     sub, rest = (plain[0], plain[1:]) if plain else ("", [])
-    if project and local and sub in (("sync", "add", "run") if mgr == "uv" else ("install", "sync", "add", "update")) \
-            and not any(f in ("--no-project", "--no-sync", "--script") for f, _ in flags):
+    if project and local and sub in _PY_PROJECT[mgr][1] and not any(f in ("--no-project", "--no-sync", "--script") for f, _ in flags):
         named = _Install()
-        for pkg in rest if sub == "add" else ():
+        for pkg in rest if sub in ("add", "install") else ():
             named.py(pkg, "")
         if mgr == "uv":
             upgrade = any(f in ("-U", "--upgrade") for f, _ in flags) or \
                 {re.sub(r"[-_.]+", "-", re.split(r"[=<>!~\[ ]", v)[0]).lower()
                  for f, v in flags if f in ("-P", "--upgrade-package")}
         else:
-            upgrade = sub == "update" and (not rest or {re.sub(r"[-_.]+", "-", p).lower() for p in rest})
+            upgrade = sub == "update" and (not rest or {re.sub(r"[-_.]+", "-", re.split(r"[=<>!~\[ ]", p)[0]).lower()
+                                                        for p in rest})
             upgrade = upgrade or set()
-        dirs = ("--directory", "--project") if mgr == "uv" else ("-C", "--directory", "-P", "--project")
+        lock_name, _, dirs = _PY_PROJECT[mgr]
+        if mgr == "pdm":
+            lock_name = next((v for f, v in flags if f in ("-L", "--lockfile") and v), lock_name)
         where = next((v for f, v in flags if f in dirs and v), None)
         d = _resolve(cwd, where) if where else cwd
         if d and _isdir(d):
-            _add_py_project(inst, d, f"{mgr}.lock", _replaced(named), upgrade, sub == "run")
+            _add_py_project(inst, d, lock_name, _replaced(named), upgrade, sub == "run")
     if sub in ("run", "x") and mgr in ("uv", "pipx"):
         # `uv run script.py` runs project code; `uv tool run X` and `pipx run X` fetch X
         if rest and not source and (mgr == "pipx" or args[:1] == ["tool"]):

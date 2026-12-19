@@ -12,7 +12,7 @@
       "name": "nullcone",
       "source": "./plugin",
       "description": "Checks the web addresses, packages, downloads and AI models Claude is about to use against Nullcone's free list of known threats, and blocks known-malicious ones first. Also scans Python pickles and git folders on your machine for hidden code. No account or API key.",
-      "version": "0.1.20",
+      "version": "0.1.21",
       "author": {
         "name": "Nullcone",
         "email": "hi@nullcone.ai"
