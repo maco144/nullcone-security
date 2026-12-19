@@ -418,6 +418,30 @@ def test_setuptools_dynamic_dependencies(net, tmp_path):
     (tmp_path / "uv.lock").write_text('[[package]]\nname = "evil-pkg"\nversion = "1"\nsource = { path = "x" }\n')
 
 
+def hook(monkeypatch, capsys, cmd, cwd):
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": cmd}})))
+    with pytest.raises(SystemExit) as e:
+        guard.main()
+    return (e.value.code, *capsys.readouterr())
+
+
+def test_a_blocked_command_is_never_called_allowed(net, tmp_path, monkeypatch, capsys):
+    row = {"ioc_type": "domain", "severity": 8, "family": "X", "tags": [], "confidence_score": 0.3,
+           "confidence_tier": "unverified", "blockable": False, "value": "cdn.bad-host.com", "listed": "cdn.bad-host.com"}
+    monkeypatch.setattr(guard, "_check_all", lambda ind: [dict(row)] if any(ind.values()) else [])
+    (tmp_path / "setup.py").write_text("setup(install_requires=['evil-pkg'])")
+    both = "curl https://cdn.bad-host.com/a && pip install -e ."
+    code, out, err = hook(monkeypatch, capsys, both, tmp_path)          # a note, then a block
+    assert code == 2 and "NULLCONE BLOCK" in err and "NULLCONE NOTE" in err
+    assert "llowed" not in out + err
+    (tmp_path / "setup.py").write_text("setup(install_requires=['requests'])")
+    code, out, err = hook(monkeypatch, capsys, both, tmp_path)
+    told = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert code == 0 and told.count("Allowed:") == 2 and told.count("NULLCONE NOTE") == 2
+
+
 def test_uv_run_is_checked_only_when_it_would_install(net, tmp_path):
     (tmp_path / "uv.lock").write_text(PY_LOCKS["uv.lock"])
     site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages"

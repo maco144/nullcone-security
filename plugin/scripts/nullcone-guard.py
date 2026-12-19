@@ -163,17 +163,21 @@ def _query(param: str, value: str) -> Optional[dict]:
 # so only blocks were ever seen. Notes now go out in the documented shape, once, at exit.
 
 _NOTES: list[str] = []
+_ALLOWED: list[str] = []          # one per note
 
 
-def _note(text: str) -> None:
+def _note(text: str, allowed: str = "") -> None:
+    """`allowed` says the command goes ahead. It is held back until that is certain: a later check may
+    still block, and stderr is then the reason text Claude reads."""
     _NOTES.append(text)
-    print(text, file=sys.stderr)        # debug log, and the reason text if a block follows
+    _ALLOWED.append(allowed)
+    print(text, file=sys.stderr)
 
 
 def _deliver_notes(event: str) -> None:
     if not _NOTES:
         return
-    text = "\n\n".join(_NOTES)
+    text = "\n\n".join(f"{n}\n{a}" if a else n for n, a in zip(_NOTES, _ALLOWED))
     if event == "PreSkillShellCommand":       # takes no additionalContext: tell the user instead
         print(json.dumps({"systemMessage": text}))
     else:
@@ -2279,9 +2283,8 @@ def _artifact_report(findings: list[_Finding], context: str, session_id: str) ->
             lines += [f"    {f.path}" for f in named]               # every explicit target, in full
             if len(rest) > len(named):
                 lines.append(f"    +{len(rest) - len(named)} more")
-        lines.append("Allowed: nothing here is known-malicious, but it could not be verified clean. "
-                     "Review it (`nullcone scan-artifact <path>`) before trusting it.")
-        _note(_redact("\n".join(lines)))
+        _note(_redact("\n".join(lines)), "Allowed: nothing here is known-malicious, but it could not be verified "
+              "clean. Review it (`nullcone scan-artifact <path>`) before trusting it.")
     return None
 
 
@@ -2309,7 +2312,7 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
             message = _artifact_report(sc.findings, context, session_id)
     except Exception as e:                                           # noqa: BLE001
         try:
-            _note(f"NULLCONE NOTE: artifact check skipped ({type(e).__name__}); command allowed.")
+            _note(f"NULLCONE NOTE: artifact check skipped ({type(e).__name__}).", "Command allowed.")
         except Exception:
             pass
         return
@@ -3554,11 +3557,8 @@ def _warn_mentions(hits: list[dict]) -> None:
             f"  {_shown(h)} — {h['ioc_type']}, severity {h['severity']}/10, "
             f"family {h['family']}"
         )
-    lines.append(
-        "Allowed: the command reads or inspects locally, it does not contact them. "
-        "Verify that is what you intended."
-    )
-    _note("\n".join(lines))
+    _note("\n".join(lines), "Allowed: the command reads or inspects locally, it does not contact them. "
+          "Verify that is what you intended.")
 
 
 def _warn_unverified(hits: list[dict]) -> None:
@@ -3571,11 +3571,10 @@ def _warn_unverified(hits: list[dict]) -> None:
             f"  {_shown(h)} — {h['ioc_type']}, severity {h['severity']}/10, "
             f"confidence {h['confidence_score']} ({h['confidence_tier']}), tags {', '.join(h['tags']) or 'none'}"
         )
-    lines.append(
+    _note("\n".join(lines), (
         "Allowed: unverified listings are too noisy to block on. "
         "Set NULLCONE_BLOCK_TIERS=unverified,community,validated,enterprise to block them too."
-    )
-    _note("\n".join(lines))
+    ))
 
 
 def _block(hits: list[dict], context: str, note: str = "") -> None:
@@ -3722,6 +3721,7 @@ def main():
     _HOOK_T0 = time.monotonic()
     _SHLEX_SPENT[0] = 0
     _NOTES.clear()
+    _ALLOWED.clear()
     try:
         data = json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
