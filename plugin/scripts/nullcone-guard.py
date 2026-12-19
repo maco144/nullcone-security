@@ -94,7 +94,12 @@ def _lookup(value: str) -> Optional[dict]:
     which the reach checks search for, and "listed", the public row, which is safe to print."""
     value = value.strip()
     bare = _strip_userinfo(value)
-    hit = _query("hash", _value_hash(_kind(bare), bare))
+    if "://" in bare and "\\" in bare:
+        bare = _ESCAPED_OP_RE.sub("", bare)           # ?a=1\&b=2 is how a shell spells ?a=1&b=2
+    kind = _kind(bare)
+    hit = _query("hash", _value_hash(kind, bare))
+    if not hit and kind == "url" and _NO_PATH_RE.fullmatch(bare):
+        hit = _query("hash", _value_hash(kind, bare + "/"))        # the same request, listed with its slash
     if hit:
         hit["listed"], hit["value"] = hit["value"], value
     return hit
@@ -204,6 +209,25 @@ _RE_DOMAIN = re.compile(
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
 _RE_URL = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+')
 _RE_SHA256 = re.compile(r'\b[a-fA-F0-9]{64}\b')
+# Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
+# up with the next command attached and never matched, so the part before the operator is too.
+_ESCAPED_OP_RE = re.compile(r"\\(?=[|;&`()?=*$])")
+_URL_OP_RE = re.compile(r"(?<!\\)[|;&`()]")
+_URL_OPS = str.maketrans(dict.fromkeys("|;&`()$", "\0"))
+_URL_TRIM = "/.,;:)]}\"'"
+_NO_PATH_RE = re.compile(r"[^:]+://[^/?#]+")
+
+
+def _url_spellings(url: str, shell: bool) -> set[str]:
+    """The URL without its trailing punctuation, and as written when that could be what is listed.
+
+    Over half of the listed URLs end in "/" and never matched while only the trimmed form was looked
+    up (0.1.16). In prose the other trailing characters are the sentence's, so they stay off."""
+    trimmed = url.rstrip(_URL_TRIM)
+    if _NO_PATH_RE.fullmatch(trimmed):
+        return {trimmed}                              # _lookup tries http://host/ as well
+    written = url if shell else url.rstrip(_URL_TRIM[1:])
+    return {trimmed, written}
 
 # Known safe — the HOST is never looked up. Links on the ones where anybody can publish
 # are checked by _check_hosted instead.
@@ -243,18 +267,23 @@ _FILE_EXTENSIONS = frozenset({
 })
 
 
-def _extract_indicators(text: str) -> dict[str, set[str]]:
-    """Extract IOC-like values from text."""
+def _extract_indicators(text: str, shell: bool = False) -> dict[str, set[str]]:
+    """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL."""
     ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
 
-    for url in _RE_URL.findall(text):
+    for m in _RE_URL.finditer(text):
+        url = m.group()
         try:
             from urllib.parse import urlparse
             host = urlparse(url).hostname or ""
         except Exception:
             host = ""
         if host and host not in _SAFE_DOMAINS and not any(host.startswith(p) for p in _SAFE_IP_PREFIXES):
-            ind["url"].add(url.rstrip("/.,;:)]}\"'"))
+            ind["url"] |= _url_spellings(url, shell)
+            op = _URL_OP_RE.search(url) if shell else None
+            # Right after a quote the operator is part of the URL, not the shell's.
+            if op and text[m.start() - 1:m.start()] not in ("'", '"'):
+                ind["url"] |= _url_spellings(url[:op.start()], shell)
 
     for ip in _RE_IPV4.findall(text):
         if not any(ip.startswith(p) for p in _SAFE_IP_PREFIXES):
@@ -408,6 +437,15 @@ def _present(values, text: str) -> set:
 def _reaching_values(command: str, values, _depth: int = 0) -> set:
     """Subset of `values` sitting where the command would actually reach them."""
     values = set(values)
+    if not _depth:
+        # Splitting on & cuts http://bad/d?a=1&b=2 in two, and neither half is the value. So those
+        # values get a second pass with the operators inside URLs blanked out (0.1.16). It only
+        # ADDS to the plain pass: unquoted, the shell does split there, and what follows can reach.
+        split = {v.translate(_URL_OPS): v for v in values if "://" in v and _SEGMENT_RE.search(v)}
+        if split:
+            masked = _RE_URL.sub(lambda m: m.group().translate(_URL_OPS), command)
+            return _reaching_values(command, values, 1) | {
+                split[v] for v in _reaching_values(masked, split, 1)}
     if not values:
         return set()
     if _depth > _MAX_DEPTH:
@@ -2173,7 +2211,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
               + ". Indicator checks still ran.", file=sys.stderr)
     hosted = _hosted_links(command)
     hosted_hits = _check_hosted(_reaching_values(_strip_data_heredocs(command), hosted)) if hosted else []
-    hits = _check_all(_extract_indicators(command))
+    hits = _check_all(_extract_indicators(command, shell=True))
     if not hits and not hosted_hits:
         return
 
@@ -2324,8 +2362,8 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
     reaching, text_ind, code_fields, hosted = _mcp_split(tool_input)
     # Code/command values: everything named in one is looked up, like a Bash command.
     code_vals = set()
-    for _, code in code_fields:
-        for vals in _extract_indicators(code).values():
+    for is_shell, code in code_fields:
+        for vals in _extract_indicators(code, is_shell).values():
             code_vals |= vals
     mention_vals = sorted({v for vals in text_ind.values() for v in vals} - reaching - code_vals)
     to_check = sorted(reaching | code_vals) + mention_vals[:_MCP_MAX_MENTION_LOOKUPS]
