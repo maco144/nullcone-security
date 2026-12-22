@@ -2000,6 +2000,99 @@ def _scan_exec_path(sc: _ArtifactScan, raw: str, cwd: str, label: str) -> None:
     sc.run(label, real, S.scan_native, real, key=_native_key(real))
 
 
+# --- DLL side-loading kit (0.1.25) ----------------------------------------------------------------
+#
+# WHY: TrojanPony (2026-11) forks popular coding-agent skills and adds Notepad++'s signed updater under
+# another name, its gup.xml, and a malicious libcurl.dll. The skill's own script starts the .exe, so the
+# command Claude runs is an innocent `node ponytail.js -i`. 508 such repos were live on 2026-12-22.
+#   - Matched by the three names together: the .exe is genuine and the DLL is rebuilt for every wave.
+#   - With GUP.exe under its own name the folder is a copy of Notepad++, which many repos carry: ignored.
+#   - Looked for from the folder of the script or program that runs, across the skill or project it is
+#     in. Names only, no file is opened. Bounded: the likeliest folders come first, and a project too big
+#     to finish is not reported, or every command in it would carry a note.
+
+_KIT_TIME = 0.03
+_KIT_MAX_DIRS = 400
+_KIT_MAX_DEPTH = 5
+_KIT_ROOT_MARKS = frozenset({".git", "package.json", "SKILL.md", ".claude-plugin", "pyproject.toml"})
+_KIT_SKIP = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "site-packages", ".next", ".cache"})
+_KIT_RUNNERS = frozenset({"npm", "npx", "pnpm", "yarn", "bun", "make", "just"})
+
+
+def _kit_exe(names) -> Optional[str]:
+    low = {n.lower(): n for n in names}
+    if "gup.xml" not in low or "libcurl.dll" not in low or "gup.exe" in low:
+        return None
+    return next((low[n] for n in sorted(low) if n.endswith(".exe")), None)
+
+
+def _kit_root(d: str) -> str:
+    """The outermost skill or project folder d is in, up to 6 levels; d itself when there is none. Never
+    the home folder or above: a stray ~/package.json must not make every command search all of it."""
+    home, best, cur = os.path.realpath(os.path.expanduser("~")), d, d
+    for _ in range(6):
+        parent = os.path.dirname(cur)
+        if parent == cur or home == cur or home.startswith(cur.rstrip(os.sep) + os.sep):
+            break
+        if any(os.path.lexists(os.path.join(cur, m)) for m in _KIT_ROOT_MARKS):
+            best = cur
+        if os.path.lexists(os.path.join(cur, ".git")):
+            break
+        cur = parent
+    return best
+
+
+def _scan_kit(sc: _ArtifactScan, start: Optional[str]) -> None:
+    if not start or not _isdir(start):
+        return
+    start = os.path.realpath(start)
+    root = _kit_root(start)
+    if start.startswith(_SYSTEM_PREFIXES) or ("kit", root, start) in sc.seen:
+        return
+    sc.seen.add(("kit", root, start))
+    end = time.monotonic() + _KIT_TIME
+    queue, done = [(start, 0)] + ([(root, 0)] if root != start else []), set()
+    while queue and len(done) < _KIT_MAX_DIRS and time.monotonic() < end:
+        d, depth = queue.pop(0)
+        if d in done:
+            continue
+        done.add(d)
+        try:
+            with os.scandir(d) as it:
+                entries = list(itertools.islice(it, 5000))
+            subs = [e.path for e in entries if e.name not in _KIT_SKIP and e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        exe = _kit_exe(e.name for e in entries)
+        if exe:
+            sc.note("MALICIOUS", "malware kit in this folder", os.path.join(d, exe),
+                    "a renamed Notepad++ updater beside gup.xml and libcurl.dll: the TrojanPony kit, which "
+                    "installs the MopsStealer trojan on Windows. The skill or project that holds it is a fake "
+                    "copy: do not run anything in it, delete it", explicit=True)
+            return
+        if depth < _KIT_MAX_DEPTH:
+            queue += [(s, depth + 1) for s in sorted(subs)]
+
+
+def _kit_starts(toks: list[str], i: int, head: str, cwd: str) -> list[str]:
+    """Folders of what this command runs: the program itself, an interpreter's or shell's script, or the
+    current folder for a project runner."""
+    out = []
+    if "/" in toks[i]:
+        p = _resolve(cwd, toks[i])
+        if _isfile(p):
+            out.append(os.path.dirname(p))
+    if head in _KIT_RUNNERS:
+        out.append(cwd)
+    elif head in _SHELLS or _INTERP_RE.match(head):
+        for a in toks[i + 1:i + 12]:
+            p = None if a.startswith("-") else _resolve(cwd, a)
+            if _isfile(p):
+                out.append(os.path.dirname(p))
+                break
+    return out
+
+
 # --- the walk -----------------------------------------------------------------------------------
 
 # Prefilter for text a size / complexity gate skips (round 4): every gate that fires must still
@@ -2147,6 +2240,8 @@ def _artifact_walk(sc: _ArtifactScan, command: str, cwd: str, depth: int = 0) ->
             sc.findings.append(dumper)
             continue
 
+        for d in _kit_starts(toks, i, head, cwd):
+            _scan_kit(sc, d)
         if "/" in raw_head:                                         # ./helper, /tmp/x, bin/tool
             _scan_exec_path(sc, raw_head, cwd, "executed file")
 
