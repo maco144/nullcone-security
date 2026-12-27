@@ -95,7 +95,7 @@ def main():
             failures.append(f"  {why}\n    want exit {want_code} + {want_text!r}, got exit {code}: {err.strip()[:160]!r}")
 
     hooks = json.load(open(HOOKS))["hooks"].get("PreSkillShellCommand", [])
-    if not any(h.get("matcher") == "Bash" and "nullcone-guard.py" in h["hooks"][0]["command"] for h in hooks):
+    if not any(h.get("matcher") == "Bash" and "nullcone-hook.py" in h["hooks"][0]["command"] for h in hooks):
         failures.append("  hooks.json does not register the guard on PreSkillShellCommand/Bash")
 
     total = len(CASES) + 1

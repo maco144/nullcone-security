@@ -12,6 +12,7 @@ import io
 import json
 import marshal
 import os
+import shlex
 import statistics
 import struct
 import subprocess
@@ -419,6 +420,24 @@ def test_redact():
 
 # --- timing: the whole hook, as Claude Code runs it ----------------------------------------------
 
+def hook_argv():
+    """The Bash hook's command from hooks.json, as Claude Code runs it."""
+    root = os.path.join(os.path.dirname(GUARD_PATH), "..")
+    with open(os.path.join(root, "hooks", "hooks.json")) as f:
+        hook = json.load(f)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    return [sys.executable] + shlex.split(hook.replace("${CLAUDE_PLUGIN_ROOT}", root))[1:]
+
+
+@pytest.mark.parametrize("cmd,code", [("ls -la", 0), ("""python3 -c "import pickle;pickle.load(open('evil.pkl','rb'))" """, 2)])
+def test_the_hook_entry_point_keeps_exit_codes(tmp_path, cmd, code):
+    (tmp_path / "evil.pkl").write_bytes(evil_pickle())
+    data = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
+                       "session_id": "entry", "tool_input": {"command": cmd}})
+    r = subprocess.run(hook_argv(), input=data.encode(), capture_output=True, cwd=str(tmp_path),
+                       env=dict(os.environ, NULLCONE_API_URL="http://127.0.0.1:9", TMPDIR=str(tmp_path)), timeout=10)
+    assert r.returncode == code, r.stderr[-300:]
+
+
 def test_hook_p95_under_200ms(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
@@ -443,13 +462,14 @@ def test_hook_p95_under_200ms(tmp_path):
     ]
     assert len(commands) == 20
     env = dict(os.environ, NULLCONE_API_URL="http://127.0.0.1:9", TMPDIR=str(tmp_path))
+    argv = hook_argv()
     times = []
     for rnd in range(3):
         for cmd in commands:
             data = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(work),
                                "session_id": f"timing{rnd}", "tool_input": {"command": cmd}})
             t = time.perf_counter()
-            subprocess.run([sys.executable, GUARD_PATH], input=data.encode(), capture_output=True,
+            subprocess.run(argv, input=data.encode(), capture_output=True,
                            cwd=str(work), env=env, timeout=10)
             times.append(time.perf_counter() - t)
     p95 = statistics.quantiles(times, n=20)[-1]

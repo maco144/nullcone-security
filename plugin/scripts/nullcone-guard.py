@@ -242,6 +242,29 @@ _RE_IPV4 = re.compile(
 _RE_DOMAIN = re.compile(
     r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.){1,40}(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b'
 )
+# Every domain ends in a dot and a TLD, and spans at most 40 * 64 + 63 characters. _domains runs the
+# regex only near such endings: on 2 MB of "a.a.a." it retried 40 labels at every position (4.9 s).
+# Text dense with real endings is still searched in full.
+_TLD_DOT_RE = re.compile(r"\.(?:xn--[a-zA-Z0-9-]|[a-zA-Z]{2,18}\b)")
+_DOMAIN_SPAN = 40 * 64 + 63
+_WORD_RUN_RE = re.compile(r"\w*")
+
+
+def _domains(text: str):
+    """_RE_DOMAIN.finditer(text): the same matches, without searching text far from any TLD."""
+    ends, n, i = [m.start() for m in _TLD_DOT_RE.finditer(text)], len(text), 0
+    while i < len(ends):
+        lo = max(ends[i] - _DOMAIN_SPAN, 0)
+        # Cut just after a non-word character: a domain ends in a letter, so none ends at the cut,
+        # and \b before it reads as in the whole text. pos keeps \b at lo right too.
+        end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
+        while i + 1 < len(ends) and ends[i + 1] - _DOMAIN_SPAN < end:
+            i += 1
+            end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
+        yield from _RE_DOMAIN.finditer(text, lo, end)
+        i += 1
+
+
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
 _RE_URL = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+')
 _RE_SHA256 = re.compile(r'\b[a-fA-F0-9]{64}\b')
@@ -426,7 +449,7 @@ def _extract_indicators(text: str, shell: bool = False) -> dict[str, set[str]]:
     for link in sorted(_hosted_links(text), key=len, reverse=True):
         names = names.replace(link, " ")
     names = _strip_userinfo(names)
-    for m in _RE_DOMAIN.finditer(names):
+    for m in _domains(names):
         d = m.group().lower()
         if names[max(m.start() - 3, 0):m.start()] == "://":      # what a shell contacts in http://host;:a@b
             if d not in _SAFE_DOMAINS:
@@ -517,6 +540,7 @@ _SHLEX_SPENT = [0]
 # and reach checks fail closed, and handle_bash prints a note.
 _SEG_STEPS = 200_000
 _COMPLEX = [False]                # set when _TooComplex fired in this hook call (for handle_bash's note)
+_SEG_REFUSED = [None]             # (text, _SEG_STEPS) _segments last refused: refusing it again is free
 
 
 class _TooComplex(Exception):
@@ -645,10 +669,15 @@ _HOSTED = ("github.com", "raw.githubusercontent.com", "gist.githubusercontent.co
 # Stops before ? # & so a query string cannot hide the link from _reaching_values, which
 # splits commands on &. The scheme is optional because curl's is. Anchored on the host, with
 # the text before it checked separately, so a 4 MB command stays linear.
+# The lookahead lets the regex skip, at C speed, every character no host starts with (5x on 4 MB).
 _HOSTED_RE = re.compile(
-    r"(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
-# No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
-_HOSTED_LEAD_RE = re.compile(r"(?:^|[^\w.@/-])((?:https?://)?(?:[^\s/@'\"<>?#&;|`()\\,]{1,256}@)?)\Z", re.I)
+    r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
+# The text before the host: an optional scheme and userinfo, after a character that cannot be part of
+# a host. No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
+# Read backwards from the host, so it is one anchored match, not a search from 270 start positions
+# (100,000 links took 1.7 s). Greedy, it takes the longest lead, as a forward search would: a scheme
+# cannot sit inside the userinfo, since / ends it.
+_HOSTED_LEAD_REV_RE = re.compile(r"(@[^\s/@'\"<>?#&;|`()\\,]{1,256})?(?://:s?ptth)?(?=[^\w.@/-]|\Z)", re.I)
 _MAX_HOSTED_FOUND = 1000
 _GITHUB_FILE_RE = re.compile(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I)
 _MAX_HOSTED = 50
@@ -661,9 +690,9 @@ def _hosted_links(text: str) -> set[str]:
         if n >= 100_000:                  # megabytes of repeated links: stay inside the hook's time
             break
         start = max(0, m.start() - 270)
-        lead = _HOSTED_LEAD_RE.search(text[start:m.start()])
+        lead = _HOSTED_LEAD_REV_RE.match(text[start:m.start()][::-1])
         if lead:
-            links.add(lead.group(1) + m.group())
+            links.add(lead.group()[::-1] + m.group())
             if len(links) >= _MAX_HOSTED_FOUND:
                 break
     return links
@@ -720,8 +749,9 @@ def _check_hosted(links) -> list[dict]:
 _HF_HOSTS = ("huggingface.co", "hf.co", "www.huggingface.co")
 _OLLAMA_HOSTS = ("ollama.com", "www.ollama.com", "registry.ollama.ai", "ollama.ai")
 _MODEL_SEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+# (?=[hwor]): see _HOSTED_RE. Without it, 4 MB of ";" took 0.55 s here.
 _MODEL_URL_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co|ollama\.com|registry\.ollama\.ai)/[^\s'\"<>)]+", re.I)
+    r"(?=[hwor])(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co|ollama\.com|registry\.ollama\.ai)/[^\s'\"<>)]+", re.I)
 _PY_HF_RE = re.compile(
     r"(?:from_pretrained|hf_hub_download|snapshot_download|Llama\.from_pretrained)\(\s*"
     r"(?:repo_id\s*=\s*)?['\"]([A-Za-z0-9][\w.-]*/[\w.-]+)['\"]")
@@ -928,12 +958,16 @@ def _segments(text: str, ops: Optional[list] = None):
     ("|", "||", "&&", "|&", ";", "&", "\\n", "`", "$(" or "" for the last).
     Runs of ordinary characters are consumed by regex: a per-character loop took 3.6 s on 4 MB.
     Raises _TooComplex past _SEG_STEPS loop steps (one per operator / quote / escape)."""
+    if (text, _SEG_STEPS) == _SEG_REFUSED[0]:         # the checks segment one command several times
+        _COMPLEX[0] = True
+        raise _TooComplex(f"more than {_SEG_STEPS} shell operators, quotes or escapes")
     segs, cur, q, i, n, ends = [], [], None, 0, len(text), []
     steps = 0
     while i < n:
         steps += 1
         if steps > _SEG_STEPS:
             _COMPLEX[0] = True
+            _SEG_REFUSED[0] = (text, _SEG_STEPS)
             raise _TooComplex(f"more than {_SEG_STEPS} shell operators, quotes or escapes")
         if q == "'":
             j = text.find("'", i)
@@ -3423,6 +3457,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
         return
     _SHLEX_SPENT[0] = 0
     _COMPLEX[0] = False
+    _SEG_REFUSED[0] = None
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
     handle_artifacts(command, cwd, context, session_id)
     handle_model_fetch(command, context, on_block)

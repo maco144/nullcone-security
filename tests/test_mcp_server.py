@@ -119,4 +119,4 @@ def test_versions_agree():
 def test_plugin_folder_stands_alone():
     assert (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
     for h in json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"].values():
-        assert all('"${CLAUDE_PLUGIN_ROOT}/scripts/nullcone-guard.py"' in x["hooks"][0]["command"] for x in h)
+        assert all('"${CLAUDE_PLUGIN_ROOT}/scripts/nullcone-hook.py"' in x["hooks"][0]["command"] for x in h)
