@@ -79,3 +79,12 @@ def test_stays_linear(text):
     start = time.process_time()
     guard._extract_indicators(text, shell=True)
     assert time.process_time() - start < 4.0
+
+
+def test_breaks_in_the_label_chain_stop_the_search():
+    # Dense with real endings, each after 39 labels and a '..': the search retried 40 labels across
+    # each break (2.9 s). It now starts after the last break, so it takes about a tenth of a second.
+    text = ("a." * 39 + ".ab ") * 25000
+    start = time.process_time()
+    assert list(guard._domains(text)) == []
+    assert time.process_time() - start < 1.0
