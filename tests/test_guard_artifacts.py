@@ -12,6 +12,7 @@ import io
 import json
 import marshal
 import os
+import shlex
 import statistics
 import struct
 import subprocess
@@ -443,13 +444,17 @@ def test_hook_p95_under_200ms(tmp_path):
     ]
     assert len(commands) == 20
     env = dict(os.environ, NULLCONE_API_URL="http://127.0.0.1:9", TMPDIR=str(tmp_path))
+    root = os.path.join(os.path.dirname(GUARD_PATH), "..")
+    with open(os.path.join(root, "hooks", "hooks.json")) as f:
+        hook = json.load(f)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    argv = [sys.executable] + shlex.split(hook.replace("${CLAUDE_PLUGIN_ROOT}", root))[1:]   # as Claude Code runs it
     times = []
     for rnd in range(3):
         for cmd in commands:
             data = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(work),
                                "session_id": f"timing{rnd}", "tool_input": {"command": cmd}})
             t = time.perf_counter()
-            subprocess.run([sys.executable, GUARD_PATH], input=data.encode(), capture_output=True,
+            subprocess.run(argv, input=data.encode(), capture_output=True,
                            cwd=str(work), env=env, timeout=10)
             times.append(time.perf_counter() - t)
     p95 = statistics.quantiles(times, n=20)[-1]

@@ -43,6 +43,7 @@ plugin/                          what gets installed
   .claude-plugin/plugin.json     manifest and icon
   .mcp.json                      starts the tools
   hooks/hooks.json               when the guard runs
+  scripts/nullcone-hook.py       what the hooks run: the guard, from cached bytecode
   scripts/nullcone-guard.py      the guard
   scripts/artifact_scanner.py    file scanner, copied from maco144/nullcone and pinned by hash
   scripts/mcp-server.py          the tools
