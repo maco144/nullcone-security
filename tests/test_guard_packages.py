@@ -342,14 +342,14 @@ def test_lockfile_version_wins_over_pyproject(net, tmp_path):
     assert run("uv add hijacked==1.9", tmp_path) == "allow"             # the fix
 
 
-def test_odd_pyproject_never_crashes_or_hangs(net, tmp_path):
+def test_odd_pyproject_never_crashes_or_hangs(net, tmp_path, speed_limit):
     import time
     t = time.time()
     for bad in ("", "[", "]]]", "[project\ndependencies = [", 'x = """' * 20000, "[{" * 100_000, '"\\' * 100_000,
                 "a = {" * 50_000, "[tool.poetry.dependencies]\n" + "{ " * 50_000, "dependencies = [\n" + "'a',\n" * 200_000):
         (tmp_path / "pyproject.toml").write_text(bad)
         assert run("uv sync", tmp_path) in ("allow", "note")
-    assert time.time() - t < 10
+    assert time.time() - t < speed_limit(10)
 
 
 SETUP_PY = [
@@ -513,7 +513,7 @@ def test_registry_replies(monkeypatch):
         assert guard._published("npm", "a") is None
 
 
-def test_big_lockfile_and_big_command_stay_fast(net, tmp_path):
+def test_big_lockfile_and_big_command_stay_fast(net, tmp_path, speed_limit):
     import time
     (tmp_path / "package.json").write_text("{}")
     (tmp_path / "package-lock.json").write_text(json.dumps({"packages": {
@@ -523,4 +523,4 @@ def test_big_lockfile_and_big_command_stay_fast(net, tmp_path):
     assert run("npm install evil", tmp_path) == "block"                 # the named one survives it
     assert run("npm install " + "a " * 200_000) in ("allow", "note")
     assert run("cat <<'EOF'\n" + "npm install evil\n" * 50_000 + "EOF") == "allow"
-    assert time.time() - t < 12
+    assert time.time() - t < speed_limit(12)

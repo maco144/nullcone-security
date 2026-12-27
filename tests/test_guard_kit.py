@@ -83,10 +83,10 @@ def test_home_is_never_searched(tmp_path, monkeypatch, capsys):
     assert not blocked("node tools/x.js", tmp_path, capsys)
 
 
-def test_bounded_on_a_big_project(tmp_path):
+def test_bounded_on_a_big_project(tmp_path, speed_limit):
     for i in range(1500):
         (tmp_path / "p" / f"d{i % 40}" / f"e{i}").mkdir(parents=True)
     put(tmp_path / "p", "package.json", "run.js")
     t0 = time.monotonic()
     guard.handle_artifacts("node run.js; npm test; npm run a; node ./run.js", str(tmp_path / "p"))
-    assert time.monotonic() - t0 < 0.3
+    assert time.monotonic() - t0 < speed_limit(0.3)

@@ -64,12 +64,12 @@ def test_the_extra_pass_never_hides_another_reach(monkeypatch):
 
 @pytest.mark.parametrize("text", ["http://a.example/" + "&" * 2_000_000, "http://a.example/x&y " * 60_000,
                                   "curl http://a.example/" + "\\&" * 1_000_000, "http://" * 300_000])
-def test_stays_linear(text):
+def test_stays_linear(text, speed_limit):
     start = time.monotonic()
     ind = guard._extract_indicators(text, shell=True)
     assert ind["url"]
     guard._reaching_values(text, {QUERY, PLAIN})
-    assert time.monotonic() - start < 3.0
+    assert time.monotonic() - start < speed_limit(3.0)
 
 
 def test_only_command_lines_get_the_extra_lookup():
