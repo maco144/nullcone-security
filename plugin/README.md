@@ -79,7 +79,7 @@ All are optional environment variables.
 ## If something goes wrong
 
 - **A command was blocked by mistake.** The message names the listed item. If you trust it, run the command in your own terminal, and please [report it](https://github.com/maco144/nullcone-security/issues).
-- **Nothing is ever checked.** Run `python3 --version` and make sure it is 3.9 or later. Then run `claude --debug` and look for `nullcone-guard`.
+- **Nothing is ever checked.** Run `python3 --version` and make sure it is 3.9 or later; on an older one the guard says so and blocks skill shell lines. Then run `claude --debug` and look for `nullcone-guard`.
 - **The tools are missing.** Run `/mcp` and look for `nullcone`.
 
 Questions and security reports: [hi@nullcone.ai](mailto:hi@nullcone.ai) or [GitHub issues](https://github.com/maco144/nullcone-security/issues).

@@ -48,7 +48,7 @@ plugin/                          what gets installed
   scripts/artifact_scanner.py    file scanner, copied from maco144/nullcone and pinned by hash
   scripts/mcp-server.py          the tools
   skills/  agents/
-tests/                           python3 -m pytest tests
+tests/                           python3 -m pytest tests (run on 3.9, the oldest the guide names, and 3.12)
                                  speed targets alone: python3 -m pytest tests --speed
 scripts/update_tlds.py           refreshes the domain-ending list before a release
 scripts/live_check.py            fails if the live list stops blocking the guide's examples
