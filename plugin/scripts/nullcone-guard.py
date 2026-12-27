@@ -42,8 +42,28 @@ from typing import Optional
 # Nullcone API endpoint — public, no auth needed for IOC lookups
 _API_URL = os.getenv("NULLCONE_API_URL", "https://nullcone.ai/api")
 
+_SETTING_NOTES: list[str] = []       # main() hands these on as notes on every call
+
+
+def _int_setting(name: str, default: int, low: int, high: int) -> int:
+    """A whole-number setting. A bad value falls back to the default with a note: an error here,
+    at load time, is a crash that Claude Code would read as "go ahead"."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is None or not low <= value <= high:
+        _SETTING_NOTES.append(f"NULLCONE NOTE: {name} must be a whole number from {low} to {high}; "
+                              f"using the default, {default}.")
+        return default
+    return value
+
+
 # Severity threshold — only block on IOCs at or above this severity
-_MIN_BLOCK_SEVERITY = int(os.getenv("NULLCONE_MIN_SEVERITY", "5"))
+_MIN_BLOCK_SEVERITY = _int_setting("NULLCONE_MIN_SEVERITY", 5, 0, 10)
 
 # Confidence tiers that may BLOCK. An "unverified" hit is still reported, as a note.
 #
@@ -3871,6 +3891,8 @@ def main():
     _SHLEX_SPENT[0] = 0
     _NOTES.clear()
     _ALLOWED.clear()
+    for text in _SETTING_NOTES:
+        _note(text)
     try:
         data = json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
