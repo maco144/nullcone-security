@@ -3795,6 +3795,7 @@ def _safe_report(data: dict, blocked: list[dict]) -> str:
 
 def _report_skill(data: dict, blocked: list[dict]) -> str:
     """Submit the skill as a SKILL IOC if opted in. Returns a line for the block message."""
+    import urllib.error, urllib.request
     if not _TELEMETRY:
         return ("Share this skill with the Nullcone network (sends only its SHA-256 and the "
                 "indicator above): export NULLCONE_TELEMETRY=1")
@@ -3824,7 +3825,6 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
         "tags": ["skill-runtime", "supply-chain"] + sorted({f"reached-{h['ioc_type']}" for h in blocked}),
         "source": "nullcone-guard",
     }
-    import urllib.error, urllib.request
     req = urllib.request.Request(
         f"{_API_URL}/v1/ioc", data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "X-Agent-Id": "nullcone-guard",
