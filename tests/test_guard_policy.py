@@ -66,7 +66,7 @@ def run(g, tool, tool_input, row):
 
 
 BASH_REACH = {"command": f"curl -s https://{HOST}/x"}
-BASH_MENTION = {"command": f"grep {HOST} notes.md"}
+BASH_MENTION = {"command": f"grep -F https://{HOST}/x notes.md"}
 FETCH = {"url": f"https://{HOST}/x"}
 
 # (guard env, tool, input, api row, want exit, want text in stderr, why)
