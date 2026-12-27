@@ -79,3 +79,15 @@ def test_stays_linear(text):
     start = time.process_time()
     guard._extract_indicators(text, shell=True)
     assert time.process_time() - start < 4.0
+
+
+
+@pytest.mark.parametrize("tail", [".ab ", "-.ab ", ".-ab.ab ", "b" * 70 + ".ab "])
+def test_breaks_in_the_label_chain_stop_the_search(tail):
+    # 39 labels, then a dot no domain crosses, before a real ending: the search retried 40 labels
+    # across each such break (2.6 to 5 s for 4 MB). It now starts after the last break (about 0.3 s).
+    text = ("a." * 39 + tail) * 50000
+    start = time.process_time()
+    found = [m.span() for m in guard._domains(text)]
+    assert time.process_time() - start < 2.0
+    assert found[:100] == [m.span() for m in guard._RE_DOMAIN.finditer(text[:40000])][:100]

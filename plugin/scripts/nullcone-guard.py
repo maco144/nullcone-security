@@ -244,25 +244,40 @@ _RE_DOMAIN = re.compile(
 )
 # Every domain ends in a dot and a TLD, and spans at most 40 * 64 + 63 characters. _domains runs the
 # regex only near such endings: on 2 MB of "a.a.a." it retried 40 labels at every position (4.9 s).
-# Text dense with real endings is still searched in full.
+# A domain holds only letters, digits, '-' and dots with a letter or digit on each side, and no
+# label of 64 letters or digits. The search starts after the last break (anything else) before an
+# ending and stops at the next one after it: on ('a.' * 39 + '.ab ') * 25000 it retried 40 labels
+# across each '..' (2.9 s).
 _TLD_DOT_RE = re.compile(r"\.(?:xn--[a-zA-Z0-9-]|[a-zA-Z]{2,18}\b)")
 _DOMAIN_SPAN = 40 * 64 + 63
 _WORD_RUN_RE = re.compile(r"\w*")
+_LABEL_RUN_RE = re.compile(r"[a-zA-Z0-9-]*")
+_LAST_BREAK_RE = re.compile(
+    r"(?s:.*)(?:[^a-zA-Z0-9.-]|(?<![a-zA-Z0-9])\.|\.(?![a-zA-Z0-9])|[a-zA-Z0-9]{64})"
+)
 
 
 def _domains(text: str):
     """_RE_DOMAIN.finditer(text): the same matches, without searching text far from any TLD."""
-    ends, n, i = [m.start() for m in _TLD_DOT_RE.finditer(text)], len(text), 0
-    while i < len(ends):
-        lo = max(ends[i] - _DOMAIN_SPAN, 0)
+    last_break, label_run, word_run = _LAST_BREAK_RE.match, _LABEL_RUN_RE.match, _WORD_RUN_RE.match
+    n, scan, brk, lo, end = len(text), 0, 0, 0, -99
+    for t in _TLD_DOT_RE.finditer(text):
+        e = t.start()
+        # A gap of up to 16 characters holds at most 8 labels to retry, cheaper than another
+        # finditer, so an ending that near joins the window.
+        if e > end + 16:
+            # Each stretch is scanned once for the last break; endpos e + 2 shows what follows the dot.
+            m = last_break(text, scan, e + 2)
+            brk, scan = (m.end() if m else brk), e
+            if max(e - _DOMAIN_SPAN, brk) > end + 16:
+                if end >= 0:
+                    yield from _RE_DOMAIN.finditer(text, lo, end)
+                lo = max(e - _DOMAIN_SPAN, brk)
         # Cut just after a non-word character: a domain ends in a letter, so none ends at the cut,
         # and \b before it reads as in the whole text. pos keeps \b at lo right too.
-        end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
-        while i + 1 < len(ends) and ends[i + 1] - _DOMAIN_SPAN < end:
-            i += 1
-            end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
+        end = min(word_run(text, label_run(text, e + 1, min(e + 65, n)).end()).end() + 1, n)
+    if end >= 0:
         yield from _RE_DOMAIN.finditer(text, lo, end)
-        i += 1
 
 
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
