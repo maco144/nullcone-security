@@ -31,9 +31,7 @@ import re
 import shlex
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import urllib.parse         # urllib.request (+ ssl, http.client, email) is ~30 ms: imported only where used
 import warnings
 from typing import Optional
 
@@ -117,6 +115,7 @@ def _shown(hit: dict) -> str:
 
 def _query(param: str, value: str) -> Optional[dict]:
     """The row matching value= or hash=, if it is one the guard should act on."""
+    import urllib.error, urllib.request
     try:
         url = f"{_API_URL}/v1/ioc?{param}={urllib.parse.quote(value, safe='')}"
         req = urllib.request.Request(url, method="GET")
@@ -3279,6 +3278,7 @@ def _package_walk(inst: _Install, command: str, cwd: str, local: bool = True, de
 
 def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
     """Listed packages among these name hashes; None when the list could not be reached."""
+    import urllib.request
     req = urllib.request.Request(
         f"{_API_URL}/v1/packages/check", data=json.dumps({"hashes": hashes}).encode(), method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "nullcone-claude-code-plugin/0.1"})
@@ -3293,6 +3293,7 @@ def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
 def _published(provider: str, name: str) -> Optional[tuple[set, dict]]:
     """(versions on the public registry, {tag: version}); empty when the package is gone, None when
     the registry did not answer."""
+    import urllib.error, urllib.request
     if provider == "npm":
         url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@")
         headers = {"Accept": "application/vnd.npm.install-v1+json"}
@@ -3821,6 +3822,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
         "tags": ["skill-runtime", "supply-chain"] + sorted({f"reached-{h['ioc_type']}" for h in blocked}),
         "source": "nullcone-guard",
     }
+    import urllib.error, urllib.request
     req = urllib.request.Request(
         f"{_API_URL}/v1/ioc", data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "X-Agent-Id": "nullcone-guard",
