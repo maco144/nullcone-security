@@ -39,7 +39,12 @@ def main(**extra_env: str) -> int:
     failed = 0
     for command in EXAMPLES:
         with tempfile.TemporaryDirectory() as work:
-            r = run(command, work, **extra_env)
+            try:
+                r = run(command, work, **extra_env)
+            except subprocess.TimeoutExpired:
+                failed += 1
+                print(f"FAILED  hook timed out: {command}")
+                continue
         if r.returncode == 2:
             print(f"ok      blocked: {command}")
             continue
