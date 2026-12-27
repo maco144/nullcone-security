@@ -50,6 +50,7 @@ plugin/                          what gets installed
   skills/  agents/
 tests/                           python3 -m pytest tests
 scripts/update_tlds.py           refreshes the domain-ending list before a release
+scripts/live_check.py            fails if the live list stops blocking the guide's examples
 ```
 
 Everything the plugin runs is Python's standard library, in readable source.
