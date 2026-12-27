@@ -244,14 +244,17 @@ _RE_DOMAIN = re.compile(
 )
 # Every domain ends in a dot and a TLD, and spans at most 40 * 64 + 63 characters. _domains runs the
 # regex only near such endings: on 2 MB of "a.a.a." it retried 40 labels at every position (4.9 s).
-# A domain holds only letters, digits, '-' and single dots, so the search also starts after the last
-# break (another character, or '..') before an ending and stops at the next one after it: on
-# ('a.' * 39 + '.ab ') * 25000 it retried 40 labels across each '..' (2.9 s).
+# A domain holds only letters, digits, '-' and dots with a letter or digit on each side, and no
+# label of 64 letters or digits. The search starts after the last break (anything else) before an
+# ending and stops at the next one after it: on ('a.' * 39 + '.ab ') * 25000 it retried 40 labels
+# across each '..' (2.9 s).
 _TLD_DOT_RE = re.compile(r"\.(?:xn--[a-zA-Z0-9-]|[a-zA-Z]{2,18}\b)")
 _DOMAIN_SPAN = 40 * 64 + 63
 _WORD_RUN_RE = re.compile(r"\w*")
 _LABEL_RUN_RE = re.compile(r"[a-zA-Z0-9-]*")
-_LAST_BREAK_RE = re.compile(r"(?s:.*)(?:[^a-zA-Z0-9.-]|\.(?=\.))")
+_LAST_BREAK_RE = re.compile(
+    r"(?s:.*)(?:[^a-zA-Z0-9.-]|(?<![a-zA-Z0-9])\.|\.(?![a-zA-Z0-9])|[a-zA-Z0-9]{64})"
+)
 
 
 def _domains(text: str):
@@ -263,8 +266,8 @@ def _domains(text: str):
         # A gap of up to 16 characters holds at most 8 labels to retry, cheaper than another
         # finditer, so an ending that near joins the window.
         if e > end + 16:
-            # Each stretch of text is scanned once for the last break; endpos e + 1 lets '..' end at e.
-            m = last_break(text, scan, e + 1)
+            # Each stretch is scanned once for the last break; endpos e + 2 shows what follows the dot.
+            m = last_break(text, scan, e + 2)
             brk, scan = (m.end() if m else brk), e
             if max(e - _DOMAIN_SPAN, brk) > end + 16:
                 if end >= 0:
