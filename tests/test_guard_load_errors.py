@@ -118,3 +118,29 @@ def test_escaped_event_name_still_fails_closed(tmp_path):
     p = subprocess.run([sys.executable, str(_HOOK)], input=payload, env=env,
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 2
+
+
+def run_hook_as(version, payload):
+    """The real entry point, told it runs on an older Python (the check reads sys.version_info)."""
+    shim = ("import runpy, sys; sys.version_info = %r; sys.argv = [%r]; runpy.run_path(%r, run_name='__main__')"
+            % (version, str(_HOOK), str(_HOOK)))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NULLCONE_")}
+    p = subprocess.run([sys.executable, "-c", shim], input=json.dumps(payload), env=env,
+                       capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stderr
+
+
+def test_too_old_python_fails_closed_on_a_skill_line():
+    code, err = run_hook_as((3, 8, 20), skill("git status"))
+    assert code == 2 and "needs Python 3.9 or later, this is 3.8" in err and "not run" in err
+
+
+def test_too_old_python_says_so_elsewhere():
+    code, err = run_hook_as((3, 8, 20), pretool("git status"))
+    assert code == 1 and "needs Python 3.9 or later, this is 3.8; nothing was checked" in err
+    assert "Traceback" not in err
+
+
+def test_oldest_promised_python_still_runs_the_guard():
+    code, err = run_hook_as((3, 9, 0), skill("git status"))
+    assert code == 0 and not err
