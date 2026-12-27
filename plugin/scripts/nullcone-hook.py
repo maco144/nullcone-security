@@ -14,18 +14,19 @@ import sys
 _SKILL_LINE = "PreSkillShellCommand"
 
 
-def _event(raw: str) -> str:
+def _skill_line(raw: bytes) -> bool:
     try:
         import json
         data = json.loads(raw)
-        return data.get("hook_event_name", "") if isinstance(data, dict) else ""
-    except Exception:
-        return ""
+        return isinstance(data, dict) and data.get("hook_event_name") == _SKILL_LINE
+    except Exception:                       # unreadable: go by the text, and fail closed if it says so
+        return _SKILL_LINE.encode() in raw
 
 
-_raw = sys.stdin.read()
-sys.stdin = io.StringIO(_raw)        # the guard reads its hook JSON from here
+_raw = b""
 try:
+    _raw = sys.stdin.buffer.read()
+    sys.stdin = io.StringIO(_raw.decode(sys.stdin.encoding or "utf-8"))    # the guard reads its JSON here
     _spec = importlib.util.spec_from_file_location(
         "nullcone_guard", os.path.join(os.path.dirname(os.path.abspath(__file__)), "nullcone-guard.py"))
     guard = importlib.util.module_from_spec(_spec)
@@ -33,7 +34,7 @@ try:
     _spec.loader.exec_module(guard)
     guard.main()
 except Exception as e:
-    if _SKILL_LINE not in _raw or _event(_raw) != _SKILL_LINE:
+    if not _skill_line(_raw):
         raise
     print(f"NULLCONE BLOCK: guard error on a skill load-time shell line ({type(e).__name__}); not run.",
           file=sys.stderr)

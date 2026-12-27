@@ -88,3 +88,33 @@ def test_hook_still_runs_the_guard(tmp_path):
     p = subprocess.run([sys.executable, str(_HOOK)], input=json.dumps(skill("git status")), env=env,
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0 and not p.stderr
+
+
+@pytest.mark.parametrize("bad", ["", "comunity,validated", "high"])
+def test_bad_tiers_fall_back_with_a_note(monkeypatch, bad):
+    monkeypatch.setenv("NULLCONE_BLOCK_TIERS", bad)
+    g = load_guard(monkeypatch, "5")
+    assert g._BLOCK_TIERS == {"community", "validated", "enterprise"}
+    assert any("NULLCONE_BLOCK_TIERS" in n for n in g._SETTING_NOTES)
+
+
+def test_good_tiers_are_kept(monkeypatch):
+    monkeypatch.setenv("NULLCONE_BLOCK_TIERS", "unverified, Community")
+    g = load_guard(monkeypatch, "5")
+    assert g._BLOCK_TIERS == {"unverified", "community"} and not g._SETTING_NOTES
+
+
+@pytest.mark.parametrize("bad", ["0_9", "+7", "٧"])
+def test_odd_number_forms_get_the_note(monkeypatch, bad):
+    g = load_guard(monkeypatch, bad)
+    assert g._MIN_BLOCK_SEVERITY == 5 and g._SETTING_NOTES
+
+
+def test_escaped_event_name_still_fails_closed(tmp_path):
+    payload = json.dumps(skill("git status")).replace("PreSkillShellCommand", "PreSkill\\u0053hellCommand")
+    (tmp_path / "shlex.py").write_text("raise RuntimeError('broken at load')\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NULLCONE_")}
+    env["PYTHONPATH"] = str(tmp_path)
+    p = subprocess.run([sys.executable, str(_HOOK)], input=payload, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 2

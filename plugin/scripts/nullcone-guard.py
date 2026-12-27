@@ -51,10 +51,7 @@ def _int_setting(name: str, default: int, low: int, high: int) -> int:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
-    try:
-        value = int(raw)
-    except ValueError:
-        value = None
+    value = int(raw) if re.fullmatch(r"\s*[0-9]+\s*", raw) else None
     if value is None or not low <= value <= high:
         _SETTING_NOTES.append(f"NULLCONE NOTE: {name} must be a whole number from {low} to {high}; "
                               f"using the default, {default}.")
@@ -72,10 +69,24 @@ _MIN_BLOCK_SEVERITY = _int_setting("NULLCONE_MIN_SEVERITY", 5, 0, 10)
 # and a major chat platform at severity 7, and the guard blocked commands that reached
 # them — while the API already scored both "unverified" (0.47-0.48). A downstream scanner
 # (agent-kit) filtering on that tier was more precise than Nullcone's own guard.
-_BLOCK_TIERS = frozenset(
-    t.strip() for t in os.getenv("NULLCONE_BLOCK_TIERS", "community,validated,enterprise").split(",")
-    if t.strip()
-)
+_TIERS = ("unverified", "community", "validated", "enterprise")
+
+
+def _tiers_setting(name: str, default: str) -> frozenset:
+    """A comma list of tiers. Any name not in _TIERS, or no name at all, falls back to the default
+    with a note: a typo must not quietly stop every block."""
+    raw = os.getenv(name)
+    if raw is None:
+        return frozenset(default.split(","))
+    tiers = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    if tiers and all(t in _TIERS for t in tiers):
+        return frozenset(tiers)
+    _SETTING_NOTES.append(f"NULLCONE NOTE: {name} must list tiers from {', '.join(_TIERS)}; "
+                          f"using the default, {default}.")
+    return frozenset(default.split(","))
+
+
+_BLOCK_TIERS = _tiers_setting("NULLCONE_BLOCK_TIERS", "community,validated,enterprise")
 
 # ---------------------------------------------------------------------------
 # Nullcone REST API client (zero dependencies — stdlib only)
