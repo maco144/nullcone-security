@@ -71,8 +71,8 @@ All are optional environment variables.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NULLCONE_MIN_SEVERITY` | `5` | Ignore listed threats below this severity, from 0 to 10 |
-| `NULLCONE_BLOCK_TIERS` | `community,validated,enterprise` | How well confirmed a threat must be to block. Add `unverified` to block on single reports. |
+| `NULLCONE_MIN_SEVERITY` | `5` | Ignore listed threats below this severity, from 0 to 10. Any other value uses 5, with a note |
+| `NULLCONE_BLOCK_TIERS` | `community,validated,enterprise` | How well confirmed a threat must be to block. Add `unverified` to block on single reports. An unknown name uses the default, with a note |
 | `NULLCONE_TELEMETRY` | off | Set to `1` to share blocked skills, as described above |
 | `NULLCONE_API_URL` | `https://nullcone.ai/api` | Use another Nullcone server |
 
