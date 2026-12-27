@@ -12,7 +12,7 @@ import io
 import json
 import os
 import sys
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = os.path.dirname(__file__)
@@ -43,20 +43,20 @@ ROW = {"value": HOST, "ioc_type": "domain", "severity": 8, "confidence": 80,
 
 def run(payload, boom=False):
     g = load_guard()
-    err = io.StringIO()
+    err, out = io.StringIO(), io.StringIO()
     code = 0
     patches = [mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
                mock.patch("urllib.request.urlopen", return_value=FakeResp(json.dumps(ROW).encode()))]
     if boom:
         patches.append(mock.patch.object(g, "_extract_indicators", side_effect=RuntimeError("x")))
-    with patches[0], patches[1], redirect_stderr(err):
+    with patches[0], patches[1], redirect_stderr(err), redirect_stdout(out):
         ctx = patches[2] if boom else nullcontext()
         with ctx:
             try:
                 g.main()
             except SystemExit as e:
                 code = e.code
-    return code, err.getvalue()
+    return code, err.getvalue(), out.getvalue()
 
 
 def skill(cmd, tool="Bash"):
@@ -73,7 +73,8 @@ def pretool(cmd):
 CASES = [
     (skill(f"curl -s https://{HOST}/x"), False, 2, "skill load-time shell line (skill: evil-skill)",
      "a skill reaching a known IOC at load is blocked, and the block names the skill"),
-    (skill(f"grep {HOST} notes.md"), False, 0, "NULLCONE NOTE",
+    # A URL: a bare name counts only with a real TLD (0.1.17), and .example is not one.
+    (skill(f"grep -F https://{HOST}/x notes.md"), False, 0, "NULLCONE NOTE",
      "a skill line that only mentions an IOC is a note, same as PreToolUse"),
     (skill("git status"), False, 0, "", "a clean skill line is silent"),
     ({**skill(f"curl -s https://{HOST}/x"), "tool_name": ""}, False, 2, "NULLCONE BLOCK",
@@ -90,9 +91,13 @@ CASES = [
 def main():
     failures = []
     for payload, boom, want_code, want_text, why in CASES:
-        code, err = run(payload, boom)
+        code, err, out = run(payload, boom)
         if code != want_code or (want_text and want_text not in err) or (not want_text and err):
             failures.append(f"  {why}\n    want exit {want_code} + {want_text!r}, got exit {code}: {err.strip()[:160]!r}")
+        # A skill line's note reaches the user only as systemMessage on stdout (no additionalContext).
+        elif code == 0 and want_text and payload["hook_event_name"] == "PreSkillShellCommand" \
+                and want_text not in (json.loads(out or "{}").get("systemMessage") or ""):
+            failures.append(f"  {why}\n    want {want_text!r} in stdout systemMessage, got: {out.strip()[:160]!r}")
 
     hooks = json.load(open(HOOKS))["hooks"].get("PreSkillShellCommand", [])
     if not any(h.get("matcher") == "Bash" and "nullcone-hook.py" in h["hooks"][0]["command"] for h in hooks):
