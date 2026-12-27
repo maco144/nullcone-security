@@ -31,9 +31,7 @@ import re
 import shlex
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import urllib.parse         # urllib.request (+ ssl, http.client, email) is ~30 ms: imported only where used
 import warnings
 from typing import Optional
 
@@ -117,6 +115,7 @@ def _shown(hit: dict) -> str:
 
 def _query(param: str, value: str) -> Optional[dict]:
     """The row matching value= or hash=, if it is one the guard should act on."""
+    import urllib.error, urllib.request
     try:
         url = f"{_API_URL}/v1/ioc?{param}={urllib.parse.quote(value, safe='')}"
         req = urllib.request.Request(url, method="GET")
@@ -1787,8 +1786,8 @@ def _module_pycs(d: str, dotted: str, listing: dict) -> list[str]:
 def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str,
                      stdin_files: Optional[list] = None) -> None:
     """python X.pyc / python script.py / python -m mod (no -c: code is handled by _scan_code).
-    stdin_files: files a `cat X |` before this segment feeds it."""
-    S = _artifact_scanner()
+    stdin_files: files a `cat X |` before this segment feeds it.
+    The scanner (~50 ms to load) is loaded only once there is something to queue."""
     interp = toks[i]
     args = toks[i + 1:]
     j, script, module = 0, None, None
@@ -1837,17 +1836,16 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str,
         if not _isfile(path):
             return
         d = os.path.dirname(path)
-        magics = _target_magics(S, interp, d, cwd)
         if path.endswith(".pyc"):
-            sc.run("bytecode run directly", path, S.scan_pyc, path, target_magics=magics,
-                   key=_native_key(path).replace("native:", "pyc:", 1), loader=True)
+            S = _artifact_scanner()
+            sc.run("bytecode run directly", path, S.scan_pyc, path,
+                   target_magics=_target_magics(S, interp, d, cwd), key=_native_key(path).replace("native:", "pyc:", 1), loader=True)
             return
         if os.path.basename(path) == "setup.py":
-            sc.run("package build (setup.py)", d, S.scan_package, d, size=1 << 40)
+            sc.run("package build (setup.py)", d, _artifact_scanner().scan_package, d, size=1 << 40)
         mods = _imported_modules(path, sc)
     elif module:
         d = cwd
-        magics = _target_magics(S, interp, d, cwd)
         mods = [module]
         root = os.path.join(d, *module.split("."))
         for src in (root + ".py", os.path.join(root, "__main__.py"), os.path.join(root, "__init__.py")):
@@ -1870,6 +1868,10 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str,
     _skipped(sc, "cached bytecode the run would import", pycs[_MAX_PYC_FILES:],
              f"past the cap of {_MAX_PYC_FILES} files"
              + (" (listing stopped at the import walk's bound)" if len(pycs) >= 20 * _MAX_PYC_FILES else ""))
+    if not pycs:
+        return
+    S = _artifact_scanner()
+    magics = _target_magics(S, interp, d, cwd)
     for p in pycs[:_MAX_PYC_FILES]:
         sc.run("cached bytecode the run would import", p, S.scan_pyc, p, target_magics=magics,
                key=_native_key(p).replace("native:", "pyc:", 1))
@@ -1916,7 +1918,6 @@ def _repo_root(d: str) -> Optional[str]:
 
 
 def _scan_git(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
-    S = _artifact_scanner()
     d, gitdirs, worktrees = cwd, [], []
     for t in toks[:i]:
         if t.startswith("GIT_DIR="):
@@ -1954,7 +1955,7 @@ def _scan_git(sc: _ArtifactScan, toks: list[str], i: int, cwd: str) -> None:
             targets.append(root)
     for g in targets:
         real = os.path.realpath(g)
-        sc.run("git repository", real, S.scan_git_dir, real, key="git:" + real, loader=True, size=0)
+        sc.run("git repository", real, _artifact_scanner().scan_git_dir, real, key="git:" + real, loader=True, size=0)
 
 
 # --- dumpers ------------------------------------------------------------------------------------
@@ -3294,6 +3295,7 @@ def _package_walk(inst: _Install, command: str, cwd: str, local: bool = True, de
 
 def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
     """Listed packages among these name hashes; None when the list could not be reached."""
+    import urllib.request
     req = urllib.request.Request(
         f"{_API_URL}/v1/packages/check", data=json.dumps({"hashes": hashes}).encode(), method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "nullcone-claude-code-plugin/0.1"})
@@ -3308,6 +3310,7 @@ def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
 def _published(provider: str, name: str) -> Optional[tuple[set, dict]]:
     """(versions on the public registry, {tag: version}); empty when the package is gone, None when
     the registry did not answer."""
+    import urllib.error, urllib.request
     if provider == "npm":
         url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@")
         headers = {"Accept": "application/vnd.npm.install-v1+json"}
@@ -3807,6 +3810,7 @@ def _safe_report(data: dict, blocked: list[dict]) -> str:
 
 def _report_skill(data: dict, blocked: list[dict]) -> str:
     """Submit the skill as a SKILL IOC if opted in. Returns a line for the block message."""
+    import urllib.error, urllib.request
     if not _TELEMETRY:
         return ("Share this skill with the Nullcone network (sends only its SHA-256 and the "
                 "indicator above): export NULLCONE_TELEMETRY=1")

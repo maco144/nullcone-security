@@ -501,7 +501,7 @@ def test_registry_replies(monkeypatch):
             if isinstance(x, Exception):
                 raise x
             return io.BytesIO(json.dumps(x).encode())
-        monkeypatch.setattr(guard.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)    # the guard imports it on use
     answer({"versions": {"1.0.0": {}}, "dist-tags": {"latest": "1.0.0"}})
     assert guard._published("npm", "@a/b") == ({"1.0.0"}, {"latest": "1.0.0"})
     answer({"releases": {"1.0": [{}], "0.9": []}, "info": {"version": "1.0"}})

@@ -477,6 +477,38 @@ def test_hook_p95_under_200ms(tmp_path):
     assert p95 < 0.200
 
 
+
+_LOADED = ("import atexit, runpy, sys; atexit.register(lambda: sys.stderr.write('\\nLOADED %s %s\\n' % ("
+           "'nullcone_guard_artifact_scanner' in sys.modules, 'urllib.request' in sys.modules))); "
+           "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+@pytest.mark.parametrize("cmd,scanner,net", [
+    ("ls -la", False, False), ("git status", False, False), ("git -C good status", True, False),
+    ("python3 -c 'print(1)'", False, False), ("python3 plain.py", False, False),
+    ("git -C bad log", True, False), ("python3 main.py", True, False), ("pip install ./pkg", True, False),
+    ("pip install requests", True, True),
+])
+def test_hook_loads_scanner_and_urllib_only_when_needed(tmp_path, cmd, scanner, net):
+    """The p95 promise: the artifact scanner (~50 ms) and urllib.request (~30 ms) load only for
+    commands that use them."""
+    work = tmp_path / "work"
+    work.mkdir()
+    mkrepo(work, "[core]\n" + FSMON_EVIL, name="bad")
+    mkrepo(work, "[core]\n\thooksPath = .husky\n", name="good")
+    (work / "plain.py").write_text("print(1)\n")
+    shadow_pyc(work)
+    (work / "main.py").write_text("import helper\n")
+    (work / "pkg").mkdir()
+    (work / "pkg" / "setup.py").write_text("from setuptools import setup\nsetup(name='p')\n")
+    data = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(work),
+                       "session_id": "lazy", "tool_input": {"command": cmd}})
+    argv = hook_argv()
+    r = subprocess.run([argv[0], "-c", _LOADED] + argv[1:], input=data.encode(), capture_output=True,
+                       cwd=str(work), env=dict(os.environ, NULLCONE_API_URL="http://127.0.0.1:9",
+                                               TMPDIR=str(tmp_path)), timeout=10)
+    assert f"LOADED {scanner} {net}" in r.stderr.decode(), r.stderr[-300:]
+
 # --- review round 1 ---------------------------------------------------------------------------------
 
 def test_decoy_before_evil_still_blocks(monkeypatch, capsys, tmp_path):
