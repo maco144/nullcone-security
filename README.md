@@ -49,6 +49,7 @@ plugin/                          what gets installed
   scripts/mcp-server.py          the tools
   skills/  agents/
 tests/                           python3 -m pytest tests
+                                 speed targets alone: python3 -m pytest tests --speed
 scripts/update_tlds.py           refreshes the domain-ending list before a release
 ```
 

@@ -142,8 +142,8 @@ def test_hash_matches_the_corpus_formula(monkeypatch):
     assert sent[0] == "b4c79b2f805070883f2321152ba8904ff8e72423d632fd1d8d3bebd7326b98b3"
 
 
-def test_huge_commands_stay_fast():
+def test_huge_commands_stay_fast(speed_limit):
     for unit in ("a@", "https://", "github.com/", "x:y@github.com/a ", "www."):
         t = time.perf_counter()
         guard._hosted_links(unit * (4_000_000 // len(unit)))
-        assert time.perf_counter() - t < 1.5, unit
+        assert time.perf_counter() - t < speed_limit(1.5), unit

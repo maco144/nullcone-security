@@ -438,7 +438,7 @@ def test_the_hook_entry_point_keeps_exit_codes(tmp_path, cmd, code):
     assert r.returncode == code, r.stderr[-300:]
 
 
-def test_hook_p95_under_200ms(tmp_path):
+def test_hook_p95_under_200ms(tmp_path, speed_limit):
     work = tmp_path / "work"
     work.mkdir()
     (work / "evil.pkl").write_bytes(evil_pickle())
@@ -474,7 +474,7 @@ def test_hook_p95_under_200ms(tmp_path):
             times.append(time.perf_counter() - t)
     p95 = statistics.quantiles(times, n=20)[-1]
     print(f"\nhook p95={p95 * 1000:.1f} ms  median={statistics.median(times) * 1000:.1f} ms  max={max(times) * 1000:.1f} ms")
-    assert p95 < 0.200
+    assert p95 < speed_limit(0.200)
 
 
 
@@ -520,12 +520,12 @@ def test_decoy_before_evil_still_blocks(monkeypatch, capsys, tmp_path):
     assert code == 2 and PREFIX in err and "evil.pkl" in err
 
 
-def test_padded_code_arg_still_blocks(monkeypatch, capsys, evil_dir):
+def test_padded_code_arg_still_blocks(monkeypatch, capsys, evil_dir, speed_limit):
     cmd = """python3 -c "import pickle; pickle.load(open('evil.pkl','rb')); x='""" + "A" * 250_000 + """'" """
     t = time.monotonic()
     code, err = run(monkeypatch, capsys, cmd, evil_dir)
     assert code == 2 and PREFIX in err
-    assert time.monotonic() - t < 2.0
+    assert time.monotonic() - t < speed_limit(2.0)
 
 
 def test_long_heredoc_script_still_blocks(monkeypatch, capsys, evil_dir):
@@ -597,7 +597,7 @@ def test_wrapper_value_flags(monkeypatch, capsys, evil_dir, command):
     assert code == 2 and PREFIX in err, command
 
 
-def test_many_imports_big_cache_is_bounded(monkeypatch, capsys, tmp_path):
+def test_many_imports_big_cache_is_bounded(monkeypatch, capsys, tmp_path, speed_limit):
     proj = tmp_path / "proj"
     (proj / "__pycache__").mkdir(parents=True)
     for k in range(3000):
@@ -605,7 +605,7 @@ def test_many_imports_big_cache_is_bounded(monkeypatch, capsys, tmp_path):
     (proj / "main.py").write_text("\n".join(f"import mod{k}" for k in range(2000)) + "\n")
     t = time.monotonic()
     code, _ = run(monkeypatch, capsys, "python3 main.py", proj)
-    assert code == 0 and time.monotonic() - t < 0.5
+    assert code == 0 and time.monotonic() - t < speed_limit(0.5)
 
 
 # --- review round 2 ---------------------------------------------------------------------------------
@@ -716,12 +716,12 @@ def test_segment_over_limit_is_unchecked_not_silent(monkeypatch, capsys, evil_di
 
 
 @pytest.mark.parametrize("mb", [2, 4])
-def test_multi_megabyte_commands_return_fast_with_warning(monkeypatch, capsys, evil_dir, mb):
+def test_multi_megabyte_commands_return_fast_with_warning(monkeypatch, capsys, evil_dir, mb, speed_limit):
     for cmd in ('python3 -c "import pickle; pickle.load(open(\'evil.pkl\',\'rb\')); x=\'' + "A" * (mb << 20) + '\'"',
                 "python3 - <<'EOF'\nimport pickle\n#" + "A" * (mb << 20) + "\npickle.load(open('evil.pkl','rb'))\nEOF"):
         t = time.monotonic()
         code, err = run(monkeypatch, capsys, cmd, evil_dir)
-        assert time.monotonic() - t < 2.0
+        assert time.monotonic() - t < speed_limit(2.0)
         assert code == 0 and "too large to analyse" in err
         assert str(evil_dir / "evil.pkl") in err                 # round 4: the skipped target is named
 
@@ -877,7 +877,7 @@ def test_scanner_exception_names_the_target(monkeypatch, capsys, evil_dir):
 
 
 @pytest.mark.parametrize("make", ["fifo", "devzero"])
-def test_non_regular_loader_target_is_unchecked(monkeypatch, capsys, tmp_path, make):
+def test_non_regular_loader_target_is_unchecked(monkeypatch, capsys, tmp_path, make, speed_limit):
     p = tmp_path / "x.pkl"
     if make == "fifo":
         os.mkfifo(p)
@@ -888,7 +888,7 @@ def test_non_regular_loader_target_is_unchecked(monkeypatch, capsys, tmp_path, m
         t = time.monotonic()
         code, err = run(monkeypatch, capsys, cmd, tmp_path)
         assert code == 0 and "not a regular file" in err and str(p) in err, cmd
-        assert time.monotonic() - t < 2
+        assert time.monotonic() - t < speed_limit(2)
 
 
 @pytest.mark.parametrize("command,blocks", [
@@ -909,8 +909,8 @@ def test_qtokens_ascii_whitespace_only():
 
 
 @pytest.mark.parametrize("unit", [";", "\n", "$", "''"])
-def test_pathological_4mb_commands_are_bounded(monkeypatch, capsys, tmp_path, unit):
+def test_pathological_4mb_commands_are_bounded(monkeypatch, capsys, tmp_path, unit, speed_limit):
     cmd = "echo x" + unit * ((4 << 20) // len(unit))
     t = time.monotonic()
     code, err = run(monkeypatch, capsys, cmd, tmp_path)
-    assert time.monotonic() - t < 2.0 and code == 0 and "too large to analyse" in err
+    assert time.monotonic() - t < speed_limit(2.0) and code == 0 and "too large to analyse" in err

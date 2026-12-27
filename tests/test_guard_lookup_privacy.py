@@ -180,8 +180,8 @@ def test_telemetry_never_carries_credentials(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("text", ["a" * 2_000_000, "a.b" * 700_000, "://" * 700_000, "x://" + "a" * 2_000_000,
                                   "://a" * 500_000, "x://" + "@" * 2_000_000])
-def test_userinfo_stripping_is_linear(text):
+def test_userinfo_stripping_is_linear(text, speed_limit):
     """A slow guard is an open guard: Claude Code lets the command run when the hook times out."""
     start = time.monotonic()
     guard._strip_userinfo(text)
-    assert time.monotonic() - start < 1.0
+    assert time.monotonic() - start < speed_limit(1.0)

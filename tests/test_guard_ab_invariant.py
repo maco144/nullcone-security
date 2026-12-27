@@ -273,12 +273,12 @@ def test_fetch_api_fast_path_equals_regex():
             assert guard._fetch_api(code) == bool(guard._FETCH_API_RE.search(code)), repr(s)
 
 
-def test_fetch_api_is_linear_on_4mb():
+def test_fetch_api_is_linear_on_4mb(speed_limit):
     import time
     for code in ("#" + "x" * (4 << 20), "a = 'b'\n" * 500_000, "_exec(" * 600_000):
         t = time.monotonic()
         assert not guard._fetch_api(code)
-        assert time.monotonic() - t < 0.6
+        assert time.monotonic() - t < speed_limit(0.6)
 
 
 def _write(p, data):
@@ -286,13 +286,13 @@ def _write(p, data):
         f.write(data)
 
 
-def test_too_complex_command_names_the_loader_target(monkeypatch, capsys, tmp_path):
+def test_too_complex_command_names_the_loader_target(monkeypatch, capsys, tmp_path, speed_limit):
     import time
     _write(tmp_path / "evil.pkl", EVIL)
     cmd = "echo a" + ";" * (4 << 20) + """ ; python3 -c "import pickle; pickle.load(open('evil.pkl','rb'))" """
     t = time.monotonic()
     rc, err = _run(monkeypatch, capsys, cmd, str(tmp_path), str(tmp_path))
-    assert time.monotonic() - t < 2.0
+    assert time.monotonic() - t < speed_limit(2.0)
     assert rc == 0 and "too complex to analyse" in err and str(tmp_path / "evil.pkl") in err
 
 
