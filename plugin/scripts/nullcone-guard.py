@@ -244,24 +244,23 @@ _RE_DOMAIN = re.compile(
 )
 # Every domain ends in a dot and a TLD, and spans at most 40 * 64 + 63 characters. _domains runs the
 # regex only near such endings: on 2 MB of "a.a.a." it retried 40 labels at every position (4.9 s).
-_TLD_DOT_RE = re.compile(r"\.(?:xn--|[a-zA-Z]{2})")
+# Text dense with real endings is still searched in full.
+_TLD_DOT_RE = re.compile(r"\.(?:xn--[a-zA-Z0-9-]|[a-zA-Z]{2,18}\b)")
 _DOMAIN_SPAN = 40 * 64 + 63
 _WORD_RUN_RE = re.compile(r"\w*")
 
 
 def _domains(text: str):
-    """_RE_DOMAIN.finditer(text), the same matches, in time linear in the text."""
+    """_RE_DOMAIN.finditer(text): the same matches, without searching text far from any TLD."""
     ends, n, i = [m.start() for m in _TLD_DOT_RE.finditer(text)], len(text), 0
     while i < len(ends):
         lo = max(ends[i] - _DOMAIN_SPAN, 0)
-        while True:
-            # Cut just after a non-word character: a domain ends in a letter, so none ends at the cut,
-            # and \b before it reads as in the whole text. pos keeps \b at lo right too.
+        # Cut just after a non-word character: a domain ends in a letter, so none ends at the cut,
+        # and \b before it reads as in the whole text. pos keeps \b at lo right too.
+        end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
+        while i + 1 < len(ends) and ends[i + 1] - _DOMAIN_SPAN < end:
+            i += 1
             end = min(_WORD_RUN_RE.match(text, min(ends[i] + 64, n)).end() + 1, n)
-            if i + 1 < len(ends) and ends[i + 1] - _DOMAIN_SPAN < end:
-                i += 1
-                continue
-            break
         yield from _RE_DOMAIN.finditer(text, lo, end)
         i += 1
 
@@ -541,7 +540,7 @@ _SHLEX_SPENT = [0]
 # and reach checks fail closed, and handle_bash prints a note.
 _SEG_STEPS = 200_000
 _COMPLEX = [False]                # set when _TooComplex fired in this hook call (for handle_bash's note)
-_SEG_REFUSED = [None]             # the last text _segments refused: refusing it again costs nothing
+_SEG_REFUSED = [None]             # (text, _SEG_STEPS) _segments last refused: refusing it again is free
 
 
 class _TooComplex(Exception):
@@ -959,7 +958,7 @@ def _segments(text: str, ops: Optional[list] = None):
     ("|", "||", "&&", "|&", ";", "&", "\\n", "`", "$(" or "" for the last).
     Runs of ordinary characters are consumed by regex: a per-character loop took 3.6 s on 4 MB.
     Raises _TooComplex past _SEG_STEPS loop steps (one per operator / quote / escape)."""
-    if text is _SEG_REFUSED[0]:                       # the checks segment one command several times
+    if (text, _SEG_STEPS) == _SEG_REFUSED[0]:         # the checks segment one command several times
         _COMPLEX[0] = True
         raise _TooComplex(f"more than {_SEG_STEPS} shell operators, quotes or escapes")
     segs, cur, q, i, n, ends = [], [], None, 0, len(text), []
@@ -968,7 +967,7 @@ def _segments(text: str, ops: Optional[list] = None):
         steps += 1
         if steps > _SEG_STEPS:
             _COMPLEX[0] = True
-            _SEG_REFUSED[0] = text
+            _SEG_REFUSED[0] = (text, _SEG_STEPS)
             raise _TooComplex(f"more than {_SEG_STEPS} shell operators, quotes or escapes")
         if q == "'":
             j = text.find("'", i)
@@ -3458,6 +3457,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
         return
     _SHLEX_SPENT[0] = 0
     _COMPLEX[0] = False
+    _SEG_REFUSED[0] = None
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
     handle_artifacts(command, cwd, context, session_id)
     handle_model_fetch(command, context, on_block)
