@@ -150,14 +150,14 @@ def _lookup(value: str) -> Optional[dict]:
     spellings: "value" as the command wrote it, which the reach checks search for, and "listed", the
     public row, which is safe to print."""
     value = value.strip()
-    keys = _forms(value)
+    keys = list(dict.fromkeys(_forms(value)))
     if len(keys) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(8) as pool:
             rows = list(pool.map(lambda d: _query("hash", d), keys))
     else:
         rows = [_query("hash", d) for d in keys]
-    hit = next((r for r in rows if r), None)
+    hit = next((r for r in rows if r and r["blockable"]), None) or next((r for r in rows if r), None)
     if hit:
         hit["listed"], hit["value"] = hit["value"], value
     return hit
@@ -498,14 +498,16 @@ _OTHER_TLDS = "onion i2p bit bazar coin emc lib geek indy libre pirate"
 _TLDS = frozenset((_IANA_TLDS + _OTHER_TLDS).split())
 
 
+def _no_indicators() -> dict[str, set[str]]:
+    return {"ip": set(), "domain": set(), "url": set(), "hash": set(), "word": set()}
+
+
 def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> dict[str, set[str]]:
     """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL,
     and a quote or backslash inside a word can hide a name. Values are kept as written."""
-    ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set(), "word": set()}
+    ind = _no_indicators()
     if shell:
         ind["ip"] |= _alt_ips(text)
-        if words:
-            ind["word"] |= _hidden_words(text)
 
     for m in _RE_URL.finditer(text):
         url = m.group()
@@ -548,26 +550,32 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
     for h in _RE_SHA256.findall(text):
         ind["hash"].add(h.lower())
 
+    if shell and words:
+        ind["word"] = _hidden_words(text, {v.lower() for v in ind["domain"] | ind["ip"]})
     return ind
 
 
 _MAX_HIDDEN = 50
 
 
-def _hidden_words(text: str) -> set[str]:
+def _hidden_words(text: str, found_plain: set) -> set[str]:
     """Names and addresses the shell's quote and backslash removal makes, as written: ev''il.example
-    for evil.example. The words with quotes are unquoted in one pass, and only a value they then hold
-    more often than before is searched for again, with any quotes between its characters. (A URL
+    for evil.example. The words with quotes are unquoted in one pass, and only a name that is new
+    there, or more frequent, is searched for again, with any quotes between its characters. (A URL
     keeps its backslashes as written, and _forms unquotes those.)"""
     quoted = " ".join(w for w in text.split() if _SH_QUOTED_RE.search(w)) if _SH_QUOTED_RE.search(text) else ""
     if not quoted:
         return set()
     word, low = _unquote(quoted).lower(), quoted.lower()
     ind = _extract_indicators(word, True, False)
-    hidden = sorted({v.lower() for v in ind["domain"] | ind["ip"] if word.count(v.lower()) > low.count(v.lower())})
-    if len(hidden) > _MAX_HIDDEN:
-        _note(f"NULLCONE NOTE: {len(hidden)} quoted or escaped names in one command; "
-              f"the first {_MAX_HIDDEN} were checked.")
+    names = {v.lower() for v in ind["domain"] | ind["ip"]}
+    # A new name needs no count. One also written plainly is hidden where it occurs more often, and
+    # counting is capped: each count reads the whole text.
+    new, both = sorted(names - found_plain), sorted(names & found_plain)
+    hidden = new + [v for v in both[:_MAX_HIDDEN] if word.count(v) > low.count(v)]
+    skipped = max(len(hidden) - _MAX_HIDDEN, 0) + max(len(both) - _MAX_HIDDEN, 0)
+    if skipped:
+        _note(f"NULLCONE NOTE: too many quoted or escaped names in one command; {skipped} were not checked.")
     found, q = set(), "[\\\\'\"]*"
     for v in hidden[:_MAX_HIDDEN]:
         pat = r"(?<![\w.-])" + q.join(map(re.escape, v)) + r"(?!" + q + r"(?:[\w-]|\.\w))"
@@ -652,7 +660,7 @@ def _url_keys(url: str) -> list[str]:
     if m:
         scheme, host, path, query = m.groups()
         host = unquote(host).lower()
-        name, colon, port = host.rpartition(":") if host.rpartition(":")[2].isdigit() else (host, "", "")
+        name, colon, port = host.rpartition(":") if ":" in host and host.rpartition(":")[2].isdigit() else (host, "", "")
         name = _ipv4(name) or name
         forms.append(f"{scheme.lower()}://{name}{colon}{port}{_SLASHES_RE.sub('/', unquote(path))}{unquote(query)}")
         if "%" in m.group(2):                         # the host itself, which the text never spells
@@ -3795,8 +3803,8 @@ def _mcp_strings(obj, key: str = "", depth: int = 0):
 def _mcp_split(tool_input: dict):
     """(values that reach, indicators in free text, command/code field values, trusted-host
     links that reach)."""
-    reach_ind: dict[str, set[str]] = _extract_indicators("")
-    text_ind: dict[str, set[str]] = _extract_indicators("")
+    reach_ind: dict[str, set[str]] = _no_indicators()
+    text_ind: dict[str, set[str]] = _no_indicators()
     code_fields: list[tuple[bool, str]] = []
     hosted: set[str] = set()
     used = 0

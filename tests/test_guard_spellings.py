@@ -104,3 +104,24 @@ def test_ipv4_reads_what_inet_aton_reads(text, ip):
 
 def test_versions_and_small_numbers_are_not_addresses():
     assert not guard._alt_ips("pip install a==1.2.3 b==3.12 && sleep 300 && head -n 1000 x")
+
+
+def test_a_url_on_a_decimal_host_matches_the_listed_url(monkeypatch):
+    """Only the URL is listed here, not its address."""
+    keys = guard._url_keys("http://1532817950/x")
+    assert hashlib.sha256(b"url:http://91.92.242.30/x").hexdigest() in keys
+
+
+def test_a_blocking_row_wins_over_a_weaker_exact_one(monkeypatch):
+    rows = {hashlib.sha256(b"domain:x.evil.example").hexdigest(): False,
+            hashlib.sha256(b"domain:evil.example").hexdigest(): True}
+    monkeypatch.setattr(guard, "_query", lambda p, v: dict(value=v, blockable=rows[v]) if v in rows else None)
+    assert guard._lookup("x.evil.example")["blockable"]
+
+
+def test_many_quoted_names_stay_fast(speed_limit):
+    import time
+    text = "curl " + " ".join(f"'n{i}'.example.com" for i in range(20_000))
+    start = time.monotonic()
+    guard._hidden_words(text, set())
+    assert time.monotonic() - start < speed_limit(2.0)          # was 11.8 s: a count per name
