@@ -272,42 +272,52 @@ _RE_IPV4 = re.compile(
 _RE_DOMAIN = re.compile(
     r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.){1,40}(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b'
 )
-# Every domain ends in a dot and a TLD, and spans at most 40 * 64 + 63 characters. _domains runs the
-# regex only near such endings: on 2 MB of "a.a.a." it retried 40 labels at every position (4.9 s).
-# A domain holds only letters, digits, '-' and dots with a letter or digit on each side, and no
-# label of 64 letters or digits. The search starts after the last break (anything else) before an
-# ending and stops at the next one after it: on ('a.' * 39 + '.ab ') * 25000 it retried 40 labels
-# across each '..' (2.9 s).
-_TLD_DOT_RE = re.compile(r"\.(?:xn--[a-zA-Z0-9-]|[a-zA-Z]{2,18}\b)")
-_DOMAIN_SPAN = 40 * 64 + 63
-_WORD_RUN_RE = re.compile(r"\w*")
-_LABEL_RUN_RE = re.compile(r"[a-zA-Z0-9-]*")
-_LAST_BREAK_RE = re.compile(
-    r"(?s:.*)(?:[^a-zA-Z0-9.-]|(?<![a-zA-Z0-9])\.|\.(?![a-zA-Z0-9])|[a-zA-Z0-9]{64})"
-)
+# A domain is a chain of labels: from where it starts, each label runs to the next dot, so all but
+# the first are whole segments between dots, and the regex ends at the last TLD it reaches within
+# 40 labels. _domains reads that off each '.TLD' ending, once. Retrying the regex near each ending
+# took 40 labels at every start where no break stops it: on ('a.' * 39 + 'b-' * 40 + 'b.ab ') *
+# 25000 that took 4.7 s.
+_TLD_SEG_RE = re.compile(r"(?<=\.)(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b")
+_FIRST_LABEL_RE = re.compile(r"\b[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.\Z")
+# What no domain crosses: a character outside labels, the dot after an empty, 64-character or
+# hyphen-ended segment, and a hyphen that starts a segment.
+_BREAK = r"[^a-zA-Z0-9.-]|(?<![a-zA-Z0-9])\.|\.(?<=[a-zA-Z0-9-]{64}\.)|(?<![a-zA-Z0-9-])-"
+_BREAK_RE = re.compile(_BREAK)
+_LAST_BREAK_RE = re.compile(r"(?s:.*)(?:" + _BREAK + ")")
+_LABELS, _DOMAIN_SPAN = 40, 40 * 64
 
 
 def _domains(text: str):
-    """_RE_DOMAIN.finditer(text): the same matches, without searching text far from any TLD."""
-    last_break, label_run, word_run = _LAST_BREAK_RE.match, _LABEL_RUN_RE.match, _WORD_RUN_RE.match
-    n, scan, brk, lo, end = len(text), 0, 0, 0, -99
-    for t in _TLD_DOT_RE.finditer(text):
-        e = t.start()
-        # A gap of up to 16 characters holds at most 8 labels to retry, cheaper than another
-        # finditer, so an ending that near joins the window.
-        if e > end + 16:
-            # Each stretch is scanned once for the last break; endpos e + 2 shows what follows the dot.
-            m = last_break(text, scan, e + 2)
-            brk, scan = (m.end() if m else brk), e
-            if max(e - _DOMAIN_SPAN, brk) > end + 16:
-                if end >= 0:
-                    yield from _RE_DOMAIN.finditer(text, lo, end)
-                lo = max(e - _DOMAIN_SPAN, brk)
-        # Cut just after a non-word character: a domain ends in a letter, so none ends at the cut,
-        # and \b before it reads as in the whole text. pos keeps \b at lo right too.
-        end = min(word_run(text, label_run(text, e + 1, min(e + 65, n)).end()).end() + 1, n)
-    if end >= 0:
-        yield from _RE_DOMAIN.finditer(text, lo, end)
+    """_RE_DOMAIN.finditer(text): the same matches, reading each stretch of text a fixed number of times."""
+    pos = floor = scan = low = 0
+    for t in _TLD_SEG_RE.finditer(text):
+        tp = t.start()
+        if tp <= pos:
+            continue
+        # The labels before this TLD start at the dot d: after the last break, within 40 labels.
+        m = _LAST_BREAK_RE.match(text, scan, tp)
+        if m:
+            b = m.end() - 1
+            low = b if text[b] == "." else b + 1
+        scan = tp
+        d = text.find(".", max(pos, floor, low, tp - 1 - _DOMAIN_SPAN), tp)
+        if text.count(".", d, tp) > _LABELS:
+            d = tp - 1
+            for _ in range(_LABELS - 1):
+                d = text.rfind(".", 0, d)
+        # Its segment may hold a first label only after a hyphen; the segments after it all do.
+        first = _FIRST_LABEL_RE.search(text, max(pos, d - 63, low if low < d else 0), d + 1)
+        if first:
+            start = first.start()
+        elif d < tp - 1:
+            start, d = d + 1, text.find(".", d + 1, tp)
+        else:
+            floor = tp
+            continue
+        # From there the regex ends at the furthest TLD within reach, in at most 40 labels.
+        m = _RE_DOMAIN.match(text, start)
+        yield m
+        pos = m.end()
 
 
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
