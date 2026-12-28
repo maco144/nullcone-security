@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -144,3 +145,19 @@ def test_too_old_python_says_so_elsewhere():
 def test_oldest_promised_python_still_runs_the_guard():
     code, err = run_hook_as((3, 9, 0), skill("git status"))
     assert code == 0 and not err
+
+
+def test_every_lazy_regex_compiles(monkeypatch):
+    """The guard compiles its regexes on first use, so a broken one no longer fails the load: it
+    would fail inside a handler, where PreToolUse fails open. Compile them all here instead."""
+    g = load_guard(monkeypatch, "5")
+    found = []
+    for v in vars(g).values():
+        items = v if isinstance(v, (list, tuple)) else [v]
+        for item in items:
+            for x in (item if isinstance(item, tuple) else (item,)):
+                if isinstance(x, g._LazyRe):
+                    found.append(x)
+    assert len(found) > 100
+    for rx in found:
+        assert isinstance(rx.compiled(), re.Pattern), rx.pattern

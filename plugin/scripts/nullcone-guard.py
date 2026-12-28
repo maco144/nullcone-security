@@ -41,13 +41,18 @@ class _LazyRe:
     import was ~20 ms of each hook call, and a call uses few of them. The first use of a method
     (search, sub, ...) stores the compiled pattern's own, so later calls cost what they did."""
 
-    def __init__(self, pattern: str, flags: int = 0):
-        self.pattern, self._flags = pattern, flags
+    def __init__(self, pattern: str | bytes, flags: int = 0):
+        self.pattern, self._flags, self._rx = pattern, flags, None
+
+    def compiled(self) -> re.Pattern:
+        if self._rx is None:
+            self._rx = re.compile(self.pattern, self._flags)
+        return self._rx
 
     def __getattr__(self, name: str):
         if name.startswith("_"):     # only Pattern's public API; also no recursion before __init__
             raise AttributeError(name)
-        value = getattr(re.compile(self.pattern, self._flags), name)
+        value = getattr(self.compiled(), name)
         setattr(self, name, value)
         return value
 
