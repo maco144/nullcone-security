@@ -146,16 +146,18 @@ def _kind(value: str) -> str:
 
 
 def _lookup(value: str) -> Optional[dict]:
-    """Look up a value by its hash. The hit keeps two spellings: "value" as the command wrote it,
-    which the reach checks search for, and "listed", the public row, which is safe to print."""
+    """Look up a value by its hash, in every form it could be listed under (_forms). The hit keeps two
+    spellings: "value" as the command wrote it, which the reach checks search for, and "listed", the
+    public row, which is safe to print."""
     value = value.strip()
-    bare = _strip_userinfo(value)
-    if "://" in bare and "\\" in bare:
-        bare = _ESCAPED_OP_RE.sub("", bare)           # ?a=1\&b=2 is how a shell spells ?a=1&b=2
-    kind = _kind(bare)
-    hit = _query("hash", _value_hash(kind, bare))
-    if not hit and kind == "url" and _NO_PATH_RE.fullmatch(bare):
-        hit = _query("hash", _value_hash(kind, bare + "/"))        # the same request, listed with its slash
+    keys = _forms(value)
+    if len(keys) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(8) as pool:
+            rows = list(pool.map(lambda d: _query("hash", d), keys))
+    else:
+        rows = [_query("hash", d) for d in keys]
+    hit = next((r for r in rows if r), None)
     if hit:
         hit["listed"], hit["value"] = hit["value"], value
     return hit
@@ -343,11 +345,10 @@ def _domains(text: str):
 
 
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
-_RE_URL = _LazyRe(r'(?:https?|wss?)://[^\s\'"<>]+')
+_RE_URL = _LazyRe(r'(?:https?|wss?)://[^\s\'"<>]+', re.I)      # HTTP:// is the same request
 _RE_SHA256 = _LazyRe(r'\b[a-fA-F0-9]{64}\b')
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
-_ESCAPED_OP_RE = _LazyRe(r"\\(?=[|;&`()?=*$])")
 _URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
 _URL_OPS = str.maketrans(dict.fromkeys("|;&`()$", "\0"))
 _URL_TRIM = "/.,;:)]}\"'"
@@ -497,21 +498,28 @@ _OTHER_TLDS = "onion i2p bit bazar coin emc lib geek indy libre pirate"
 _TLDS = frozenset((_IANA_TLDS + _OTHER_TLDS).split())
 
 
-def _extract_indicators(text: str, shell: bool = False) -> dict[str, set[str]]:
-    """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL."""
-    ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
+def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> dict[str, set[str]]:
+    """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL,
+    and a quote or backslash inside a word can hide a name. Values are kept as written."""
+    ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set(), "word": set()}
+    if shell:
+        ind["ip"] |= _alt_ips(text)
+        if words:
+            ind["word"] |= _hidden_words(text)
 
     for m in _RE_URL.finditer(text):
         url = m.group()
         try:
             from urllib.parse import urlparse
-            host = urlparse(url).hostname or ""
+            host = urlparse(_URL_PARTS_RE.sub(r"\1://\2\3\4", url, 1)).hostname or ""     # http:///host
         except Exception:
             host = ""
         if host and host not in _SAFE_DOMAINS and not any(host.startswith(p) for p in _SAFE_IP_PREFIXES):
             ind["url"] |= _url_spellings(url, shell)
             if _RE_DOMAIN.fullmatch(host):
                 ind["domain"].add(host)
+            elif not shell:
+                ind["ip"] |= _alt_ips(host)
             op = _URL_OP_RE.search(url) if shell else None
             # Right after a quote the operator is part of the URL, not the shell's.
             if op and text[m.start() - 1:m.start()] not in ("'", '"'):
@@ -543,6 +551,30 @@ def _extract_indicators(text: str, shell: bool = False) -> dict[str, set[str]]:
     return ind
 
 
+_MAX_HIDDEN = 50
+
+
+def _hidden_words(text: str) -> set[str]:
+    """Names and addresses the shell's quote and backslash removal makes, as written: ev''il.example
+    for evil.example. The words with quotes are unquoted in one pass, and only a value they then hold
+    more often than before is searched for again, with any quotes between its characters. (A URL
+    keeps its backslashes as written, and _forms unquotes those.)"""
+    quoted = " ".join(w for w in text.split() if _SH_QUOTED_RE.search(w)) if _SH_QUOTED_RE.search(text) else ""
+    if not quoted:
+        return set()
+    word, low = _unquote(quoted).lower(), quoted.lower()
+    ind = _extract_indicators(word, True, False)
+    hidden = sorted({v.lower() for v in ind["domain"] | ind["ip"] if word.count(v.lower()) > low.count(v.lower())})
+    if len(hidden) > _MAX_HIDDEN:
+        _note(f"NULLCONE NOTE: {len(hidden)} quoted or escaped names in one command; "
+              f"the first {_MAX_HIDDEN} were checked.")
+    found, q = set(), "[\\\\'\"]*"
+    for v in hidden[:_MAX_HIDDEN]:
+        pat = r"(?<![\w.-])" + q.join(map(re.escape, v)) + r"(?!" + q + r"(?:[\w-]|\.\w))"
+        found |= {m.group() for m in re.finditer(pat, quoted, re.I) if _SH_QUOTED_RE.search(m.group())}
+    return found
+
+
 def _check_all(indicators: dict[str, set[str]]) -> list[dict]:
     """Check all extracted indicators against the DB. Returns hits."""
     hits = []
@@ -552,6 +584,112 @@ def _check_all(indicators: dict[str, set[str]]) -> list[dict]:
             if hit:
                 hits.append(hit)
     return hits
+
+
+# Other spellings of a listed value (task 1175). A resolver reads 1549595166, 0x5b.0x5c.0xf2.0x1e and
+# 0133.0134.0362.036 as 91.92.242.30; a shell turns ev''il.example and ev\\il.example into evil.example;
+# x.evil.example is on evil.example's servers; HTTP://, //, #frag and %xx change nothing a server sees.
+# Only hashes of these forms leave the machine, as for every lookup. A one-label parent (a TLD) never.
+_IP_PART = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
+_IP_PART_RE = _LazyRe(_IP_PART)
+# Starts on a digit, so the engine skips other text fast (a lookbehind first cost 0.2 s on 4 MB of
+# quotes). [0-9][xX]... lets 5x1 through; _ipv4 refuses it.
+_IP_ALT_RE = _LazyRe(r"[0-9](?<![\w.%-][0-9])(?:[xX][0-9a-fA-F]+|[0-9]*)(?:\." + _IP_PART + r"){0,3}(?![\w-]|\.\w)")
+_SH_QUOTED_RE = _LazyRe(r"[\\'\"]")
+_URL_PARTS_RE = _LazyRe(r"([a-zA-Z][a-zA-Z0-9+.-]*):/*([^/?#]*)([^?#]*)([^#]*)", re.S)
+_SLASHES_RE = _LazyRe(r"/{2,}")
+
+
+def _unquote(text: str) -> str:
+    """text with the quotes and backslashes a shell removes from a word removed. Close enough for
+    names: a quote inside $'...' or a quoted backslash is taken out too. str methods only: per-match
+    work on 4 MB of quotes took seconds."""
+    if "\\" in text:
+        text = text.replace("\\\\", "\0").replace("\\", "").replace("\0", "\\")
+    return text.translate(_UNQUOTE)
+
+
+_UNQUOTE = str.maketrans("", "", "'\"")
+
+
+def _ipv4(text: str) -> Optional[str]:
+    """The dotted address inet_aton reads text as (1-4 parts; 0x.. hex, 0.. octal), or None."""
+    parts = text.split(".")
+    if not 1 <= len(parts) <= 4 or not all(_IP_PART_RE.fullmatch(p) for p in parts):
+        return None
+    try:
+        nums = [int(p[2:], 16) if p[:2] in ("0x", "0X") else int(p, 8 if p[:1] == "0" else 10) for p in parts]
+    except ValueError:                                # 08 is no octal number
+        return None
+    *head, last = nums
+    if any(n > 255 for n in head) or last >= 256 ** (5 - len(nums)):
+        return None
+    n = sum(v << 8 * (3 - i) for i, v in enumerate(head)) + last
+    return ".".join(str(n >> s & 255) for s in (24, 16, 8, 0))
+
+
+def _alt_ips(text: str) -> set[str]:
+    """Addresses written other than as a.b.c.d, as written. 1.2.3 (a version) and 0.x.x.x are not."""
+    found = set()
+    for m in _IP_ALT_RE.finditer(text):
+        s = m.group()
+        ip = _ipv4(s)
+        if not ip or ip == s or ip.startswith("0.") or any(ip.startswith(p) for p in _SAFE_IP_PREFIXES):
+            continue
+        parts = s.split(".")
+        plain = all(p.isdigit() and (p == "0" or p[0] != "0") for p in parts)
+        if not (plain and 1 < len(parts) < 4 and int(parts[-1]) <= 255):
+            found.add(s)
+    return found
+
+
+def _url_keys(url: str) -> list[str]:
+    """The URL as written, and as a server reads it: lower-case scheme and host, the host's %xx and
+    number spellings decoded, no runs of / in the path, %xx decoded, no fragment."""
+    from urllib.parse import unquote
+    forms, keys = [url], []
+    m = _URL_PARTS_RE.match(url)
+    if m:
+        scheme, host, path, query = m.groups()
+        host = unquote(host).lower()
+        name, colon, port = host.rpartition(":") if host.rpartition(":")[2].isdigit() else (host, "", "")
+        name = _ipv4(name) or name
+        forms.append(f"{scheme.lower()}://{name}{colon}{port}{_SLASHES_RE.sub('/', unquote(path))}{unquote(query)}")
+        if "%" in m.group(2):                         # the host itself, which the text never spells
+            keys += _domain_keys(name)
+    for f in dict.fromkeys(forms):
+        keys.append(_value_hash("url", f))
+        if _NO_PATH_RE.fullmatch(f):
+            keys.append(_value_hash("url", f + "/"))  # the same request, listed with its slash
+    return keys
+
+
+def _domain_keys(name: str) -> list[str]:
+    """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD."""
+    if _RE_IPV4.fullmatch(name) or _ipv4(name):
+        return [_value_hash("ip", _ipv4(name) or name)]
+    labels = name.lower().split(".")
+    names = [".".join(labels[i:]) for i in range(max(len(labels) - 1, 1))]
+    return [_value_hash("domain", n) for i, n in enumerate(names) if not i or n not in _SAFE_DOMAINS]
+
+
+def _forms(value: str, words: bool = True) -> list[str]:
+    """The sha256 keys a written value could be listed under, the exact one first."""
+    keys = []
+    if words and _SH_QUOTED_RE.search(value):         # as the shell passes it on
+        word = _unquote(value)
+        for vals in _extract_indicators(word, shell=True, words=False).values():
+            for v in vals:
+                keys += _forms(v, False)
+        if "://" not in value or "'" in value or '"' in value:
+            return keys
+    bare = _strip_userinfo(value)
+    kind = _kind(bare)
+    if kind == "url":
+        return keys + _url_keys(bare)
+    if kind == "domain":
+        return keys + _domain_keys(bare)
+    return keys + [_value_hash(kind, bare)]
 
 
 # ---------------------------------------------------------------------------
@@ -3657,8 +3795,8 @@ def _mcp_strings(obj, key: str = "", depth: int = 0):
 def _mcp_split(tool_input: dict):
     """(values that reach, indicators in free text, command/code field values, trusted-host
     links that reach)."""
-    reach_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
-    text_ind: dict[str, set[str]] = {"ip": set(), "domain": set(), "url": set(), "hash": set()}
+    reach_ind: dict[str, set[str]] = _extract_indicators("")
+    text_ind: dict[str, set[str]] = _extract_indicators("")
     code_fields: list[tuple[bool, str]] = []
     hosted: set[str] = set()
     used = 0

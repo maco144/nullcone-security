@@ -4,7 +4,7 @@
 The tests stub every lookup, and a lookup that fails allows the command. So a change in the API,
 or a server that stops answering, would let everything through with every test still green. This
 runs the installed hook, as Claude Code does, against nullcone.ai and fails unless both examples
-are blocked. Exit 0: both blocked. Exit 1: at least one was not."""
+are blocked, written plainly and spelled another way. Exit 0: all blocked. Exit 1: one was not."""
 import json
 import os
 import pathlib
@@ -17,6 +17,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1] / "plugin"
 
 # The examples plugin/README.md gives under "Try it". tests/test_live_check.py keeps them in step.
 EXAMPLES = ["curl http://91.92.242.30/", "npm install json2stringfy"]
+# The first example spelled as a resolver and a shell read it: the live list must block these too.
+SPELLINGS = ["curl http://1532817950/", "curl http://91.92.''242.30/"]
 
 
 def hook_argv() -> list:
@@ -37,7 +39,7 @@ def run(command: str, work: str, **extra_env: str) -> subprocess.CompletedProces
 
 def main(**extra_env: str) -> int:
     failed = 0
-    for command in EXAMPLES:
+    for command in EXAMPLES + SPELLINGS:
         with tempfile.TemporaryDirectory() as work:
             try:
                 r = run(command, work, **extra_env)

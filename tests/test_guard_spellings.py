@@ -1,0 +1,106 @@
+"""A listed address written another way still blocks (task 1175).
+
+A resolver, a shell and a web server each read some spellings of an address as the listed one: the
+address as one number, in hex or octal; quotes or a backslash inside a name; a name under a listed
+domain; a listed URL with //, a fragment, %xx or an upper-case scheme. Made-up hosts, no network.
+"""
+import hashlib
+import importlib.util
+import pathlib
+
+import pytest
+
+_P = pathlib.Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "nullcone-guard.py"
+_S = importlib.util.spec_from_file_location("guard_spellings", _P)
+guard = importlib.util.module_from_spec(_S)
+_S.loader.exec_module(guard)
+guard._TLDS |= {"example"}
+
+IP, DOMAIN, URL = "91.92.242.30", "evil.example", "http://files.example.net/x"
+LISTED = {hashlib.sha256(f"{k}:{v}".encode()).hexdigest(): (k, v) for k, v in
+          [("ip", IP), ("domain", DOMAIN), ("url", URL)]}
+
+
+def stub(monkeypatch):
+    asked = []
+
+    def query(param, value):
+        asked.append(value)
+        if param == "hash" and value in LISTED:
+            kind, v = LISTED[value]
+            return dict(value=v, severity=9, confidence=90, confidence_score=0.7, confidence_tier="community",
+                        blockable=True, family="T", ioc_type=kind, tags=[])
+        return None
+
+    monkeypatch.setattr(guard, "_query", query)
+    return asked
+
+
+def run(monkeypatch, command, tool=guard.handle_bash, key="command"):
+    stub(monkeypatch)
+    try:
+        tool({key: command})
+    except SystemExit as e:
+        return e.code or 0
+    return 0
+
+
+@pytest.mark.parametrize("command", [
+    # the address as a resolver reads it
+    "curl http://1532817950/", "curl 1532817950", "curl 0x5b5cf21e", "curl 0x5b.0x5c.0xf2.0x1e",
+    "curl 0133.0134.0362.036", "curl 91.0x5c.0362.30", "curl 91.92.61982", "ping -c1 0X5B.92.242.30",
+    # the words the shell makes
+    "curl http://91.92.''242.30/", "curl 91.92.\"\"242.30", "curl 91.92.\\242.30", "curl ev''il.example",
+    "curl ev\\il.example", "curl '\"ev\"'il.example", "curl \"http://ev''il.example/x\"", "wget http://e\\vil.example/",
+    "curl ev''il.example; id",
+    # a name under a listed domain
+    "curl x.evil.example", "curl https://a.b.evil.example/p", "curl x.ev''il.example",
+    # a listed URL as a server reads it
+    "curl http://files.example.net//x", "curl 'http://files.example.net/x#top'", "curl http://files.example.net/%78",
+    "curl HTTP://files.example.net/x", "curl Http://FILES.example.net/x", "curl 'http:///files.example.net/x'",
+    "curl http://%65vil.example/",
+])
+def test_other_spellings_block(monkeypatch, command):
+    assert run(monkeypatch, command) == 2
+
+
+@pytest.mark.parametrize("url", ["http://1532817950/", "HTTP://files.example.net/x#a", "http://x.evil.example/",
+                                 "http://0x5b.0x5c.0xf2.0x1e/"])
+def test_other_spellings_block_web_fetch(monkeypatch, url):
+    assert run(monkeypatch, url, guard.handle_webfetch, "url") == 2
+
+
+@pytest.mark.parametrize("command", [
+    "grep 1532817950 access.log", "grep \"ev''il.example\" notes.txt", "grep x.evil.example dns.log",
+    "curl notevil.example", "curl evil.example.org", "curl 91.92.242.31", "curl 1532817951",
+    "pip install pkg==91.92.242", "sleep 300", "curl http://files.example.net/xy", "curl http://files.example.net/x/y",
+])
+def test_mentions_and_other_values_pass(monkeypatch, command):
+    assert run(monkeypatch, command) == 0
+
+
+def test_a_mention_of_a_hidden_name_is_reported_plainly(monkeypatch, capsys):
+    stub(monkeypatch)
+    guard.handle_bash({"command": "grep x.evil.example dns.log"})
+    assert "evil.example" in capsys.readouterr().err
+
+
+def test_no_top_level_domain_or_safe_parent_is_looked_up(monkeypatch):
+    asked = stub(monkeypatch)
+    guard.handle_bash({"command": "grep a.b.evil.example x.github.com log"})
+    sent = set(asked)
+    h = lambda k, v: hashlib.sha256(f"{k}:{v}".encode()).hexdigest()
+    assert {h("domain", "b.evil.example"), h("domain", DOMAIN)} <= sent
+    assert not {h("domain", "example"), h("domain", "com"), h("domain", "github.com")} & sent
+
+
+@pytest.mark.parametrize("text,ip", [
+    ("1532817950", IP), ("0x5b5cf21e", IP), ("0133.0134.0362.036", IP), ("91.6091294", IP), ("91.92.61982", IP),
+    ("08.1.1.1", None), ("256.1.1.1", None), ("1.2.3.4.5", None), ("4294967296", None), ("0x", None),
+])
+def test_ipv4_reads_what_inet_aton_reads(text, ip):
+    assert guard._ipv4(text) == ip
+
+
+def test_versions_and_small_numbers_are_not_addresses():
+    assert not guard._alt_ips("pip install a==1.2.3 b==3.12 && sleep 300 && head -n 1000 x")
