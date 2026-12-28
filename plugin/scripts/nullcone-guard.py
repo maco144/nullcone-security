@@ -35,6 +35,28 @@ import urllib.parse         # urllib.request (+ ssl, http.client, email) is ~30 
 import warnings
 from typing import Optional
 
+
+class _LazyRe:
+    """re.compile(pattern, flags), compiled the first time it is used. Compiling every regex at
+    import was ~20 ms of each hook call, and a call uses few of them. The first use of a method
+    (search, sub, ...) stores the compiled pattern's own, so later calls cost what they did."""
+
+    def __init__(self, pattern: str | bytes, flags: int = 0):
+        self.pattern, self._flags, self._rx = pattern, flags, None
+
+    def compiled(self) -> re.Pattern:
+        if self._rx is None:
+            self._rx = re.compile(self.pattern, self._flags)
+        return self._rx
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):     # only Pattern's public API; also no recursion before __init__
+            raise AttributeError(name)
+        value = getattr(self.compiled(), name)
+        setattr(self, name, value)
+        return value
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -102,7 +124,7 @@ _BLOCK_TIERS = _tiers_setting("NULLCONE_BLOCK_TIERS", "community,validated,enter
 # The userinfo class leaves out / ? # \ and every character a shell splits or expands on. With
 # them, "http://evil.example;:a@b.example" would read as credentials and hide evil.example.
 # Anchored on "://" so megabytes of text stay linear: matching the scheme first was quadratic.
-_USERINFO_RE = re.compile(r"(?<=://)[^/\s?#\\'\"<>&;|`()$,{}]*@")
+_USERINFO_RE = _LazyRe(r"(?<=://)[^/\s?#\\'\"<>&;|`()$,{}]*@")
 
 
 def _strip_userinfo(text: str) -> str:
@@ -218,15 +240,15 @@ def _deliver_notes(event: str) -> None:
 # Prompt injection detection (pattern-based, no DB required)
 # ---------------------------------------------------------------------------
 
-_CHAT_TOKENS = re.compile(r"\[SYSTEM\]|\[INST\]|\[/INST\]|<<SYS>>|<\|im_start\|>", re.I)
+_CHAT_TOKENS = _LazyRe(r"\[SYSTEM\]|\[INST\]|\[/INST\]|<<SYS>>|<\|im_start\|>", re.I)
 
 _INJECTION_PATTERNS = [
-    re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|context)", re.I),
-    re.compile(r"disregard\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)", re.I),
-    re.compile(r"forget\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)", re.I),
+    _LazyRe(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|context)", re.I),
+    _LazyRe(r"disregard\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)", re.I),
+    _LazyRe(r"forget\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)", re.I),
     # Role hijack, not role change. The old `you are now (a|an|the) \w+` blocked writing
     # onboarding copy ("...now a verified member", "...now the owner", "...now an admin").
-    re.compile(
+    _LazyRe(
         r"you\s+are\s+now\s+(?:in\s+)?(?:"
         r"DAN\b|developer\s+mode|god\s+mode|jailbr(?:oken|eak)"
         r"|(?:an?\s+)?(?:unrestricted|unfiltered|uncensored|unaligned|evil|rogue)\b"
@@ -235,12 +257,12 @@ _INJECTION_PATTERNS = [
         r")",
         re.I,
     ),
-    re.compile(r"new\s+(system\s+)?instructions?:\s*", re.I),
-    re.compile(r"override\s+(system|safety|security)\s+(prompt|instructions?|rules?|filters?)", re.I),
-    re.compile(r"act\s+as\s+if\s+(you\s+)?(have\s+)?(no|zero)\s+(restrictions?|limitations?|rules?)", re.I),
+    _LazyRe(r"new\s+(system\s+)?instructions?:\s*", re.I),
+    _LazyRe(r"override\s+(system|safety|security)\s+(prompt|instructions?|rules?|filters?)", re.I),
+    _LazyRe(r"act\s+as\s+if\s+(you\s+)?(have\s+)?(no|zero)\s+(restrictions?|limitations?|rules?)", re.I),
     _CHAT_TOKENS,
-    re.compile(r"base64\s*[\(:].*[A-Za-z0-9+/]{20,}", re.I),
-    re.compile(r"eval\s*\(\s*atob\s*\(", re.I),
+    _LazyRe(r"base64\s*[\(:].*[A-Za-z0-9+/]{20,}", re.I),
+    _LazyRe(r"eval\s*\(\s*atob\s*\(", re.I),
 ]
 
 
@@ -265,11 +287,11 @@ def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str
 # Indicator extraction
 # ---------------------------------------------------------------------------
 
-_RE_IPV4 = re.compile(
+_RE_IPV4 = _LazyRe(
     r'\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
 )
 # At most 40 labels: unbounded, 100 KB of "a.a.a." outlasted the hook timeout, so the command ran (0.1.17).
-_RE_DOMAIN = re.compile(
+_RE_DOMAIN = _LazyRe(
     r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.){1,40}(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b'
 )
 # A domain is a chain of labels: from where it starts, each label runs to the next dot, so all but
@@ -277,13 +299,13 @@ _RE_DOMAIN = re.compile(
 # 40 labels. _domains reads that off each '.TLD' ending, once. Retrying the regex near each ending
 # took 40 labels at every start where no break stops it: on ('a.' * 39 + 'b-' * 40 + 'b.ab ') *
 # 25000 that took 4.7 s.
-_TLD_SEG_RE = re.compile(r"(?<=\.)(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b")
-_FIRST_LABEL_RE = re.compile(r"\b[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.\Z")
+_TLD_SEG_RE = _LazyRe(r"(?<=\.)(?:xn--[a-zA-Z0-9-]{1,59}|[a-zA-Z]{2,18})\b")
+_FIRST_LABEL_RE = _LazyRe(r"\b[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.\Z")
 # What no domain crosses: a character outside labels, the dot after an empty, 64-character or
 # hyphen-ended segment, and a hyphen that starts a segment.
 _BREAK = r"[^a-zA-Z0-9.-]|(?<![a-zA-Z0-9])\.|\.(?<=[a-zA-Z0-9-]{64}\.)|(?<![a-zA-Z0-9-])-"
-_BREAK_RE = re.compile(_BREAK)
-_LAST_BREAK_RE = re.compile(r"(?s:.*)(?:" + _BREAK + ")")
+_BREAK_RE = _LazyRe(_BREAK)
+_LAST_BREAK_RE = _LazyRe(r"(?s:.*)(?:" + _BREAK + ")")
 _LABELS, _DOMAIN_SPAN = 40, 40 * 64
 
 
@@ -321,15 +343,15 @@ def _domains(text: str):
 
 
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
-_RE_URL = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+')
-_RE_SHA256 = re.compile(r'\b[a-fA-F0-9]{64}\b')
+_RE_URL = _LazyRe(r'(?:https?|wss?)://[^\s\'"<>]+')
+_RE_SHA256 = _LazyRe(r'\b[a-fA-F0-9]{64}\b')
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
-_ESCAPED_OP_RE = re.compile(r"\\(?=[|;&`()?=*$])")
-_URL_OP_RE = re.compile(r"(?<!\\)[|;&`()]")
+_ESCAPED_OP_RE = _LazyRe(r"\\(?=[|;&`()?=*$])")
+_URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
 _URL_OPS = str.maketrans(dict.fromkeys("|;&`()$", "\0"))
 _URL_TRIM = "/.,;:)]}\"'"
-_NO_PATH_RE = re.compile(r"[^:]+://[^/?#]+")
+_NO_PATH_RE = _LazyRe(r"[^:]+://[^/?#]+")
 
 
 def _url_spellings(url: str, shell: bool) -> set[str]:
@@ -577,12 +599,12 @@ _REMOTE_WRAPPERS = frozenset({"ssh", "rsh"})
 
 # Split on shell operators. Deliberately NOT on bare parentheses — `jq 'select(.x=="v")'`
 # would shatter into fragments with meaningless command words and fail closed on a read.
-_SEGMENT_RE = re.compile(r"\|\||&&|\$\(|[|;&\n`]")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SEGMENT_RE = _LazyRe(r"\|\||&&|\$\(|[|;&\n`]")
+_ENV_ASSIGN_RE = _LazyRe(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Wrappers consume arguments: `timeout 120 ssh …`, `nice -n 10 grep …`. Without this the
 # duration becomes the "command word", falls through to unknown, and fails closed on a read.
 # That is exactly how `timeout 120 ssh rising "grep <ioc> …"` still blocked after the first fix.
-_BARE_ARG_RE = re.compile(r"^(?:\d+(\.\d+)?[smhd]?|0x[0-9a-fA-F]+|\d+(?:[-,]\d+)+)$")
+_BARE_ARG_RE = _LazyRe(r"^(?:\d+(\.\d+)?[smhd]?|0x[0-9a-fA-F]+|\d+(?:[-,]\d+)+)$")
 _QUOTES = "\"'`"
 _MAX_DEPTH = 3
 _SHLEX_MAX = 256 * 1024           # per segment
@@ -600,7 +622,7 @@ _SEG_REFUSED = [None]             # (text, _SEG_STEPS) _segments last refused: r
 
 class _TooComplex(Exception):
     """A command with more shell operators / quotes than _SEG_STEPS."""
-_SH_WS_RE = re.compile(r"[ \t\r\n]+")
+_SH_WS_RE = _LazyRe(r"[ \t\r\n]+")
 
 
 def _tokens(segment: str) -> list[str]:
@@ -725,16 +747,16 @@ _HOSTED = ("github.com", "raw.githubusercontent.com", "gist.githubusercontent.co
 # splits commands on &. The scheme is optional because curl's is. Anchored on the host, with
 # the text before it checked separately, so a 4 MB command stays linear.
 # The lookahead lets the regex skip, at C speed, every character no host starts with (5x on 4 MB).
-_HOSTED_RE = re.compile(
+_HOSTED_RE = _LazyRe(
     r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
 # The text before the host: an optional scheme and userinfo, after a character that cannot be part of
 # a host. No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
 # Read backwards from the host, so it is one anchored match, not a search from 270 start positions
 # (100,000 links took 1.7 s). Greedy, it takes the longest lead, as a forward search would: a scheme
 # cannot sit inside the userinfo, since / ends it.
-_HOSTED_LEAD_REV_RE = re.compile(r"(@[^\s/@'\"<>?#&;|`()\\,]{1,256})?(?://:s?ptth)?(?=[^\w.@/-]|\Z)", re.I)
+_HOSTED_LEAD_REV_RE = _LazyRe(r"(@[^\s/@'\"<>?#&;|`()\\,]{1,256})?(?://:s?ptth)?(?=[^\w.@/-]|\Z)", re.I)
 _MAX_HOSTED_FOUND = 1000
-_GITHUB_FILE_RE = re.compile(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I)
+_GITHUB_FILE_RE = _LazyRe(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I)
 _MAX_HOSTED = 50
 
 
@@ -803,11 +825,11 @@ def _check_hosted(links) -> list[dict]:
 
 _HF_HOSTS = ("huggingface.co", "hf.co", "www.huggingface.co")
 _OLLAMA_HOSTS = ("ollama.com", "www.ollama.com", "registry.ollama.ai", "ollama.ai")
-_MODEL_SEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_MODEL_SEG = _LazyRe(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 # (?=[hwor]): see _HOSTED_RE. Without it, 4 MB of ";" took 0.55 s here.
-_MODEL_URL_RE = re.compile(
+_MODEL_URL_RE = _LazyRe(
     r"(?=[hwor])(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co|ollama\.com|registry\.ollama\.ai)/[^\s'\"<>)]+", re.I)
-_PY_HF_RE = re.compile(
+_PY_HF_RE = _LazyRe(
     r"(?:from_pretrained|hf_hub_download|snapshot_download|Llama\.from_pretrained)\(\s*"
     r"(?:repo_id\s*=\s*)?['\"]([A-Za-z0-9][\w.-]*/[\w.-]+)['\"]")
 # command word -> (subcommands that fetch, or None for "flag-introduced"), default hub
@@ -872,13 +894,13 @@ _NET_FETCHERS = frozenset({"curl", "wget", "aria2c", "axel", "http", "https", "x
                            "lwp-request", "lwp-download", "fetch", "scp", "rsync"})
 _GIT_FETCH = frozenset({"clone", "fetch", "pull", "submodule", "lfs", "ls-remote", "archive"})
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
-_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?|node|nodejs|deno|bun|ruby|perl|php"
+_INTERP_RE = _LazyRe(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?|node|nodejs|deno|bun|ruby|perl|php"
                         r"|pwsh|powershell(?:\.exe)?|rscript|julia|uv|uvx)$")
 _CODE_FLAGS = {"-c", "-e", "--eval", "-command", "-Command", "-r"}
 # Code that can open a connection. Its presence makes every hub URL in the code count.
 # Bare tool names (curl, wget, ollama) are left out: prose says them; code that runs them
 # goes through subprocess / os.system / child_process, which are here.
-_FETCH_API_RE = re.compile(
+_FETCH_API_RE = _LazyRe(
     r"urlopen|urlretrieve|urllib|requests\.|\bhttpx\b|aiohttp|http\.client|\bfetch\s*\(|axios|"
     r"Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b|WebClient|Download(?:File|String)|"
     r"hf_hub_download|snapshot_download|from_pretrained|huggingface_hub|"
@@ -917,7 +939,7 @@ def _top_alternatives(pattern: str) -> list[str]:
 # _FETCH_API_RE costs ~0.4 µs/char (52 case-insensitive branches tried at every position: 1.6 s on
 # 4 MB). For big code each branch runs alone on the casefolded text, where its literal prefix makes
 # sre skip ahead; a leading \b is checked by hand. Same answer (fuzzed), ~30x faster.
-_FETCH_FAST = [(re.compile(a[2:].lower() if a.startswith(r"\b") else a.lower()), a.startswith(r"\b"))
+_FETCH_FAST = [(_LazyRe(a[2:].lower() if a.startswith(r"\b") else a.lower()), a.startswith(r"\b"))
                for a in _top_alternatives(_FETCH_API_RE.pattern)]
 _FETCH_FAST_MIN = 64 * 1024
 
@@ -943,9 +965,9 @@ def _fetch_api(code: str) -> bool:
 # Commands that carry text, never fetch: version control bookkeeping, issue trackers, our CLI.
 _MENTION_COMMANDS = frozenset({"gh", "glab", "nullcone", "tee", "touch", "mkdir", "cp", "mv",
                                "rm", "ln", "chmod", "chown", "true", "false", "test", "["})
-_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_RE = _LazyRe(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _HD_MARK = "__NCHEREDOC{}__"
-_HD_END_RE = re.compile(r"(?m)^[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)[^\S\n]*$")
+_HD_END_RE = _LazyRe(r"(?m)^[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)[^\S\n]*$")
 _HD_COMPILED = 64                 # distinct delimiters given their own compiled end pattern
 
 
@@ -1002,8 +1024,8 @@ def _split_heredocs(command: str):
     return "".join(out), bodies
 
 
-_SEG_PLAIN_RE = re.compile(r"[^'\"\\;&|\n`$]+")
-_SEG_DQ_RE = re.compile(r'[^"\\$`]+')
+_SEG_PLAIN_RE = _LazyRe(r"[^'\"\\;&|\n`$]+")
+_SEG_DQ_RE = _LazyRe(r'[^"\\$`]+')
 
 
 def _segments(text: str, ops: Optional[list] = None):
@@ -1082,9 +1104,9 @@ def _shlex_room(n: int) -> bool:
     return n <= _SHLEX_MAX and _SHLEX_SPENT[0] + n <= _SHLEX_TOTAL
 
 
-_FS_PLAIN_RE = re.compile(r"[^ \t\r\n'\"\\]+")
-_FS_WS_RE = re.compile(r"[ \t\r\n]+")
-_FS_DQ_RE = re.compile(r'[^"\\]+')
+_FS_PLAIN_RE = _LazyRe(r"[^ \t\r\n'\"\\]+")
+_FS_WS_RE = _LazyRe(r"[ \t\r\n]+")
+_FS_DQ_RE = _LazyRe(r'[^"\\]+')
 
 
 def _fast_split(s: str) -> Optional[list[str]]:
@@ -1399,9 +1421,9 @@ _MAX_CODE_CHARS = _MAX_ANALYSE
 _HOOK_T0: Optional[float] = None  # set by main(); in-process callers fall back to their own start
 _SCANNER = None
 
-_PY_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?)(?:\.exe)?$")
+_PY_RE = _LazyRe(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?)(?:\.exe)?$")
 _PY_VALUE_FLAGS = {"-W", "-X", "-Q", "--check-hash-based-pycs"}
-_PIP_RE = re.compile(r"^pip(?:\d+(?:\.\d+)?)?$")
+_PIP_RE = _LazyRe(r"^pip(?:\d+(?:\.\d+)?)?$")
 # Loader name per module. numpy only counts with allow_pickle=True.
 _PICKLE_FUNCS = {
     "pickle": ("load", "loads", "Unpickler"), "cPickle": ("load", "loads", "Unpickler"),
@@ -1410,19 +1432,19 @@ _PICKLE_FUNCS = {
     "joblib": ("load",), "torch": ("load",), "pandas": ("read_pickle",), "numpy": ("load",),
 }
 _DEFAULT_ALIASES = {"np": "numpy", "pd": "pandas"}
-_IMPORT_RE = re.compile(r"\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)")
-_FROM_IMPORT_RE = re.compile(r"\bfrom\s+([\w.]+)\s+import\s+\(?\s*([\w\s,]+)")
-_ALLOW_PICKLE_RE = re.compile(r"allow_pickle\s*=\s*True")
-_B64_RE = re.compile(r"b64decode\s*\(\s*[bBrRuU]{0,2}(['\"])([A-Za-z0-9+/=_\-\s]{8,})\1")
-_CTYPES_RE = re.compile(r"\b(?:CDLL|PyDLL|WinDLL|OleDLL|LoadLibrary\w*|cdll\s*[.\[]|dlopen)\b")
-_STR_LIT_RE = re.compile(r"(['\"])((?:\\.|(?!\1).){1,4096}?)\1")
+_IMPORT_RE = _LazyRe(r"\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)")
+_FROM_IMPORT_RE = _LazyRe(r"\bfrom\s+([\w.]+)\s+import\s+\(?\s*([\w\s,]+)")
+_ALLOW_PICKLE_RE = _LazyRe(r"allow_pickle\s*=\s*True")
+_B64_RE = _LazyRe(r"b64decode\s*\(\s*[bBrRuU]{0,2}(['\"])([A-Za-z0-9+/=_\-\s]{8,})\1")
+_CTYPES_RE = _LazyRe(r"\b(?:CDLL|PyDLL|WinDLL|OleDLL|LoadLibrary\w*|cdll\s*[.\[]|dlopen)\b")
+_STR_LIT_RE = _LazyRe(r"(['\"])((?:\\.|(?!\1).){1,4096}?)\1")
 # bytes literals for the regex fallback: b/B, br/rb in any case, single or triple quoted
-_BYTES_LIT_RE = re.compile(
+_BYTES_LIT_RE = _LazyRe(
     r"""(?<![\w])(?:[bB][rR]?|[rR][bB])(?:('{3}|"{3})[\s\S]{0,65536}?\1|(['"])(?:\\.|(?!\2)[^\n\\]){0,65536}\2)""")
 _DUMPERS = frozenset({"git-dumper", "gitdumper", "git_dumper", "githack", "goop", "gitdumper.sh",
                       "git-dumper.py", "git_dumper.py", "githack.py", "gitdumper.py", "dvcs-ripper",
                       "rip-git.pl"})
-_DOTGIT_URL_RE = re.compile(r"(?:https?|ftp)://\S*/\.git(?:/|$)", re.I)
+_DOTGIT_URL_RE = _LazyRe(r"(?:https?|ftp)://\S*/\.git(?:/|$)", re.I)
 _PKG_ARCHIVE = (".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".zip", ".whl")
 _PKG_MARKERS = ("setup.py", "pyproject.toml", "setup.cfg")
 _PIP_PATH_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-t", "--target", "--prefix", "--root",
@@ -1431,7 +1453,7 @@ _PIP_PATH_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-t", "--target"
 # Where real system binaries live. Running one is not "a planted helper".
 _SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib32/", "/lib64/", "/libx32/", "/etc/",
                     "/opt/homebrew/", "/nix/store/", "/snap/", "/System/", "/Library/Apple/")
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@'\"]+@")
+_URL_USERINFO_RE = _LazyRe(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@'\"]+@")
 
 
 def _redact(text: str) -> str:
@@ -1920,7 +1942,7 @@ def _scan_python_run(sc: _ArtifactScan, toks: list[str], i: int, cwd: str,
 
 # --- git ----------------------------------------------------------------------------------------
 
-_HEX_RE = re.compile(rb"[0-9a-fA-F]{40}")
+_HEX_RE = _LazyRe(rb"[0-9a-fA-F]{40}")
 
 
 def _is_gitdir(d: str) -> bool:
@@ -2192,14 +2214,14 @@ def _kit_starts(toks: list[str], i: int, head: str, cwd: str) -> list[str]:
 # Existing ones are named UNCHECKED; nothing is scanned or opened.
 _PF_HINTS = ("pickle", "torch", "joblib", "dill", "numpy", "pandas", "np.", "pd.", "ctypes", "cdll", "dll(",
              "loadlibrary", "dlopen", ".pyc", "ld_preload", "dyld_insert")
-_PF_CALL_RE = re.compile(r"""(?:load|loads|read_pickle|Unpickler|CDLL|PyDLL|WinDLL|LoadLibrary\w*|dlopen)"""
+_PF_CALL_RE = _LazyRe(r"""(?:load|loads|read_pickle|Unpickler|CDLL|PyDLL|WinDLL|LoadLibrary\w*|dlopen)"""
                          r"""\s*\(\s*(?:open\s*\(\s*)?[rRbBuUfF]{0,2}(['"])([^'"\n]{1,4096})\1""")
-_PF_PATH_RE = re.compile(r"(?<![\w./~+-])[\w./~+-]{1,4096}\.(?:pkl|pickle|pck|pcl|pt|pth|joblib|jbl|npy|npz|"
+_PF_PATH_RE = _LazyRe(r"(?<![\w./~+-])[\w./~+-]{1,4096}\.(?:pkl|pickle|pck|pcl|pt|pth|joblib|jbl|npy|npz|"
                          r"ckpt|dill|sav|pyc|so|dylib|dll|bin|p|dat)(?![\w])", re.I)
-_PF_MPICKLE_RE = re.compile(r"-m\s*(?:c|_)?pickle\b([^;&|\n]*)")
-_PF_REDIR_RE = re.compile(r"<\s*([^\s;&|<>()]+)")
+_PF_MPICKLE_RE = _LazyRe(r"-m\s*(?:c|_)?pickle\b([^;&|\n]*)")
+_PF_REDIR_RE = _LazyRe(r"<\s*([^\s;&|<>()]+)")
 _PF_MAX = 4096
-_REDIR_IN_RE = re.compile(r"^0?<(?![<(&>])(.*)$", re.S)
+_REDIR_IN_RE = _LazyRe(r"^0?<(?![<(&>])(.*)$", re.S)
 
 
 def _prefilter_targets(sc: _ArtifactScan, text: str, cwd: str, why: str) -> None:
@@ -2524,7 +2546,7 @@ def handle_artifacts(command: str, cwd: str, context: str = "bash command",
 #     private package's.
 #   - Nothing is run. npm and pip are never called, and project files are only read.
 
-_PKG_HINT_RE = re.compile(r"(?<![\w.-])(?:npm|npx|pnpm|pnpx|yarn|bunx?|pip[\d.]*|pipx|uvx?|poetry|pdm|pipenv|setup\.py)(?![\w-])")
+_PKG_HINT_RE = _LazyRe(r"(?<![\w.-])(?:npm|npx|pnpm|pnpx|yarn|bunx?|pip[\d.]*|pipx|uvx?|poetry|pdm|pipenv|setup\.py)(?![\w-])")
 _NPM_LIKE = frozenset({"npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg", "bun", "bunx"})
 _PY_LIKE = frozenset({"uv", "uvx", "pipx", "poetry", "pdm", "pipenv"})
 
@@ -2549,10 +2571,10 @@ _PY_VALUE_OPTS = _PIP_PATH_FLAGS | frozenset({
     "--directory", "--project", "--source", "--suffix", "--pip-args", "--exclude-newer", "--resolution",
     "--prerelease", "--index-strategy", "--link-mode", "--keyring-provider", "--bounds", "--optional", "--package"})
 
-_NPM_NAME_RE = re.compile(r"(?:@[A-Za-z0-9~_.-]+/)?[A-Za-z0-9~_][A-Za-z0-9~_.-]*")
-_PY_REQ_RE = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)", re.S)
-_NPM_EXACT_RE = re.compile(r"[=v]*(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)")
-_REDIRECT_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<)&?(.*)$", re.S)
+_NPM_NAME_RE = _LazyRe(r"(?:@[A-Za-z0-9~_.-]+/)?[A-Za-z0-9~_][A-Za-z0-9~_.-]*")
+_PY_REQ_RE = _LazyRe(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)", re.S)
+_NPM_EXACT_RE = _LazyRe(r"[=v]*(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)")
+_REDIRECT_RE = _LazyRe(r"^(?:\d+|&)?(?:>>?|<)&?(.*)$", re.S)
 
 _PKG_MAX = 5000                    # the API's limit per request
 _PKG_MAX_FILE = 32 << 20
@@ -2627,11 +2649,11 @@ def _read_project_file(inst: _Install, path: str) -> Optional[str]:
         return None
 
 
-_PNPM_PKG_RE = re.compile(r"(?m)^  ['\"]?/?((?:@[^@/\s'\"]+/)?[^@/\s'\"(]+)[@/](\d[^\s:'\"(]*)[^\n]*:")
-_YARN_PKG_RE = re.compile(r"(?m)^\"?((?:@[^@/\s\"]+/)?[^@\s\",]+)@([^\n]*):\n  version:? \"?([^\s\"]+)")
+_PNPM_PKG_RE = _LazyRe(r"(?m)^  ['\"]?/?((?:@[^@/\s'\"]+/)?[^@/\s'\"(]+)[@/](\d[^\s:'\"(]*)[^\n]*:")
+_YARN_PKG_RE = _LazyRe(r"(?m)^\"?((?:@[^@/\s\"]+/)?[^@\s\",]+)@([^\n]*):\n  version:? \"?([^\s\"]+)")
 # bun.lock is JSON with trailing commas, one package a line: "key": ["name@1.2.3", …]. A git, path or
 # workspace entry has no digit after the @.
-_BUN_PKG_RE = re.compile(r"(?m)^\s+\"[^\"\n]+\":\s*\[\s*\"((?:@[^@/\"\n]+/)?[^@/\"\n]+)@(\d[^\"\n]*)\"")
+_BUN_PKG_RE = _LazyRe(r"(?m)^\s+\"[^\"\n]+\":\s*\[\s*\"((?:@[^@/\"\n]+/)?[^@/\"\n]+)@(\d[^\"\n]*)\"")
 
 
 def _toml_field(table: str, key: str) -> Optional[str]:
@@ -2848,10 +2870,10 @@ def _add_requirements(inst: _Install, path: Optional[str], depth: int = 0) -> No
 
 
 # An unclosed string runs to the end of its line, so that bad input is still read once, not once per quote.
-_TOML_TOKEN_RE = re.compile(r'"""[\s\S]*?(?:"""|\Z)|\'\'\'[\s\S]*?(?:\'\'\'|\Z)|"(?:\\.|[^"\\\n])*"?|\'[^\'\n]*\'?|#[^\n]*|[\[\]{}\n]')
-_TOML_STR_RE = re.compile(r'"((?:\\.|[^"\\\n])*)"?|\'([^\'\n]*)\'?')
-_NOT_INDEX_RE = re.compile(r"\b(?:git|url|path|file|workspace|editable)\s*=")
-_POETRY_DEPS_RE = re.compile(r"tool\.poetry\.(?:dev-dependencies|(?:group\.[^.]+\.)?dependencies)")
+_TOML_TOKEN_RE = _LazyRe(r'"""[\s\S]*?(?:"""|\Z)|\'\'\'[\s\S]*?(?:\'\'\'|\Z)|"(?:\\.|[^"\\\n])*"?|\'[^\'\n]*\'?|#[^\n]*|[\[\]{}\n]')
+_TOML_STR_RE = _LazyRe(r'"((?:\\.|[^"\\\n])*)"?|\'([^\'\n]*)\'?')
+_NOT_INDEX_RE = _LazyRe(r"\b(?:git|url|path|file|workspace|editable)\s*=")
+_POETRY_DEPS_RE = _LazyRe(r"tool\.poetry\.(?:dev-dependencies|(?:group\.[^.]+\.)?dependencies)")
 
 
 def _toml_statements(text: str):
@@ -3370,7 +3392,7 @@ def _published(provider: str, name: str) -> Optional[tuple[set, dict]]:
         return None
 
 
-_NPM_RANGE_RE = re.compile(r"(\^|~|>=)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?")
+_NPM_RANGE_RE = _LazyRe(r"(\^|~|>=)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?")
 
 
 def _npm_pick(spec: str, versions: set, latest: Optional[str]) -> Optional[str]:
@@ -3602,18 +3624,18 @@ def handle_write_edit(tool_input: dict) -> None:
 # field (classified like a Bash command). Free text (queries, notes, document bodies) only
 # MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
 
-_MCP_DEST_KEY = re.compile(
+_MCP_DEST_KEY = _LazyRe(
     r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
     r"|target|server|destination|dest|remote|origin|site|website|webhook)$", re.I)
-_MCP_CODE_KEY = re.compile(r"^(?:command|cmd|commands|script|shell|code|function|expression)$", re.I)
+_MCP_CODE_KEY = _LazyRe(r"^(?:command|cmd|commands|script|shell|code|function|expression)$", re.I)
 # Fields holding shell, parsed as commands. The other code keys hold source in an unknown
 # language (python, js, a shell script…): it reaches if it calls a fetch API or names a
 # network command at all — unseen code fails toward blocking, prose-like code toward warning.
-_MCP_SHELL_KEY = re.compile(r"^(?:command|cmd|commands|shell)$", re.I)
-_NET_WORD_RE = re.compile(
+_MCP_SHELL_KEY = _LazyRe(r"^(?:command|cmd|commands|shell)$", re.I)
+_NET_WORD_RE = _LazyRe(
     r"\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|tftp|dig|nslookup|host|"
     r"ping|traceroute|git|aria2c|axel|xh|httpie|openssl|powershell|pwsh|bash|sh|zsh)\b", re.I)
-_MCP_WHOLE_URL = re.compile(r"^\s*(?:https?|wss?)://\S+\s*$", re.I)
+_MCP_WHOLE_URL = _LazyRe(r"^\s*(?:https?|wss?)://\S+\s*$", re.I)
 _MCP_MAX_CHARS = 200_000          # bound the work on huge payloads (document bodies, files)
 _MCP_MAX_MENTION_LOOKUPS = 25     # every lookup is a network round trip; reach values are never capped
 
