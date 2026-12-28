@@ -6,6 +6,7 @@ used up the API's rate limit, and a lookup that fails lets the command through.
 import hashlib
 import importlib.util
 import pathlib
+import random
 import time
 
 import pytest
@@ -82,7 +83,7 @@ def test_stays_linear(text, speed_limit):
 
 
 
-@pytest.mark.parametrize("tail", [".ab ", "-.ab ", ".-ab.ab ", "b" * 70 + ".ab "])
+@pytest.mark.parametrize("tail", [".ab ", "-.ab ", ".-ab.ab ", "b" * 70 + ".ab ", "b-" * 40 + "b.ab "])
 def test_breaks_in_the_label_chain_stop_the_search(tail, speed_limit):
     # 39 labels, then a dot no domain crosses, before a real ending: the search retried 40 labels
     # across each such break (2.6 to 5 s for 4 MB). It now starts after the last break (about 0.3 s).
@@ -91,3 +92,13 @@ def test_breaks_in_the_label_chain_stop_the_search(tail, speed_limit):
     found = [m.span() for m in guard._domains(text)]
     assert time.process_time() - start < speed_limit(2.0)
     assert found[:100] == [m.span() for m in guard._RE_DOMAIN.finditer(text[:40000])][:100]
+
+
+def test_same_matches_as_the_regex():
+    # _domains must find exactly what _RE_DOMAIN.finditer finds, on every shape of label chain.
+    rnd = random.Random(835)
+    parts = ["a", "b", "x", "n", "-", ".", "1", "_", " ", "\u00e9", "xn--", "com", "ab", "q" * 20,
+             "b" * 62, "c" * 63, "d" * 64, "a." * 41, "---", "Z"]
+    for _ in range(20000):
+        text = "".join(rnd.choice(parts) for _ in range(rnd.randint(0, 30)))
+        assert [m.span() for m in guard._domains(text)] == [m.span() for m in guard._RE_DOMAIN.finditer(text)], text
