@@ -3587,16 +3587,14 @@ def handle_write_edit(tool_input: dict) -> None:
     if not content or len(content) < 20:
         return
 
-    # Check for prompt injection in file content (special tokens excluded — see above)
+    # A phrase in a file is a note, as a listed address is (special tokens excluded — see above).
+    # Until 0.1.29 it blocked with no way out: a Laravel `APP_KEY=base64:...`, a scanner's own
+    # test of "ignore all previous instructions", a parser's docstring. The same text via Bash passed.
     injection = _check_prompt_injection(content, chat_tokens=False)
     if injection:
-        print(
-            f"NULLCONE BLOCK: Prompt injection pattern detected in file content.\n"
-            f"  Pattern: \"{injection}\"\n"
-            f"  Action: BLOCKED. This content contains a known prompt injection technique.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+        _note(f"NULLCONE NOTE: content being written matches a known prompt injection phrase "
+              f"(\"{injection[:80]}\"). Proceeding — check it is data (a test, a config, docs), "
+              f"not an instruction planted for a later reader.")
 
     # Check for embedded malicious IOCs
     indicators = _extract_indicators(content)
