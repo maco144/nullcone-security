@@ -72,6 +72,24 @@ def test_an_old_listing_says_newer_versions_may_be_out(tmp_path, monkeypatch):
     assert "newer versions may be out" in text
 
 
+def claim_at_once(guard, folder, sessions=16):
+    """What _claim_week returns in each of several processes let go at the same moment."""
+    import multiprocessing
+    ctx = multiprocessing.get_context("fork")
+    start, won = ctx.Event(), ctx.Queue()
+    def session():
+        start.wait()
+        won.put(guard._claim_week(str(folder)))
+    procs = [ctx.Process(target=session) for _ in range(sessions)]
+    for p in procs:
+        p.start()
+    start.set()
+    results = [won.get(timeout=30) for _ in procs]
+    for p in procs:
+        p.join()
+    return results
+
+
 def stamps(tmp_path):
     return sorted(p.name for p in (tmp_path / "data").iterdir())
 
@@ -101,26 +119,27 @@ def test_a_stamp_dated_in_the_future_counts_as_expired(tmp_path, monkeypatch, th
     (tmp_path / "data" / name).touch()
     os.utime(tmp_path / "data" / name, (time.time() + 30 * 86400,) * 2)
     assert note(guard) and not note(guard)
+    if this_week:
+        assert guard._claim_week(str(tmp_path / "data")) is False, "the week is taken again, once"
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_several_sessions_take_a_future_dated_week_once(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch)
+    folder = tmp_path / "data"
+    folder.mkdir()
+    stamp = folder / ("update-note-" + time.strftime("%G-W%V"))
+    stamp.touch()
+    os.utime(stamp, (time.time() + 30 * 86400,) * 2)
+    assert sum(claim_at_once(guard, folder)) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_several_sessions_claim_the_week_once(tmp_path, monkeypatch):
-    import multiprocessing
     install(tmp_path, monkeypatch)
     folder = str(tmp_path / "data")
     guard = install(tmp_path / "b", monkeypatch)       # any copy: only _claim_week is used
-    ctx = multiprocessing.get_context("fork")
-    start, won = ctx.Event(), ctx.Queue()
-    def session():
-        start.wait()
-        won.put(guard._claim_week(folder))
-    procs = [ctx.Process(target=session) for _ in range(16)]
-    for p in procs:
-        p.start()
-    start.set()
-    results = [won.get(timeout=30) for _ in procs]
-    for p in procs:
-        p.join()
-    assert sum(results) == 1
+    assert sum(claim_at_once(guard, folder)) == 1
 
 
 def test_no_stamp_no_note(tmp_path, monkeypatch):
@@ -202,8 +221,9 @@ def test_a_run_without_a_user_leaves_the_week_alone(tmp_path, monkeypatch, entry
 
 def test_the_setting_turns_it_off_and_the_note_names_it(tmp_path, monkeypatch):
     guard = install(tmp_path, monkeypatch)
-    monkeypatch.setenv("NULLCONE_UPDATE_NOTE", "0")
-    assert not note(guard) and not (tmp_path / "data").exists()
+    for value in ("0", "false", "Off"):
+        monkeypatch.setenv("NULLCONE_UPDATE_NOTE", value)
+        assert not note(guard) and not (tmp_path / "data").exists()
     monkeypatch.delenv("NULLCONE_UPDATE_NOTE")
     [text] = note(guard)
     assert "NULLCONE_UPDATE_NOTE=0" in text
@@ -282,9 +302,22 @@ def test_only_regular_files_up_to_5_mb_are_read(tmp_path, monkeypatch):
     assert guard._read_json(str(big)) is None
     assert guard._read_json(str(tmp_path)) is None
     fifo = tmp_path / "fifo"
-    os.mkfifo(fifo)
-    assert guard._read_json(str(fifo)) is None, "a FIFO is neither read nor waited on"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        assert guard._read_json(str(fifo)) is None, "a FIFO is neither read nor waited on"
     assert guard._read_json(str(tmp_path / "missing")) == {}
     ok = tmp_path / "ok.json"
     ok.write_text('{"a": 1}')
     assert guard._read_json(str(ok)) == {"a": 1}
+
+
+@pytest.mark.parametrize("name", _QUIETING)
+def test_those_variables_mean_off_even_with_the_toggle_on(tmp_path, monkeypatch, name):
+    guard = install(tmp_path, monkeypatch, auto=True)
+    monkeypatch.setenv(name, "1")
+    [text] = note(guard)
+    assert "/plugin, Marketplaces" not in text and "claude plugin update nullcone@nullcone" in text
+    for p in (tmp_path / "data").iterdir():
+        p.unlink()
+    monkeypatch.setenv(name, "0")
+    assert not note(guard), "set to 0 they turn nothing off"

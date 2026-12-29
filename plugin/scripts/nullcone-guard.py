@@ -4073,15 +4073,13 @@ def _claim_week(folder: str) -> bool:
     try:
         os.close(os.open(os.path.join(folder, week), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:                           # claimed by another session, or a future stamp
-        path = os.path.join(folder, week)
-        try:                                          # future-dated: the one session that moves it
-            if os.stat(path).st_mtime - now <= 60:    # aside takes the week
+        try:                                          # future-dated: a second file, made the same way,
+            if os.stat(os.path.join(folder, week)).st_mtime - now <= 60:     # takes the week
                 return False
-            os.replace(path, f"{path}.old-{os.getpid()}")
-            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.close(os.open(os.path.join(folder, week + "-again"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except OSError:
             return False
-        names.append(f"{week}.old-{os.getpid()}")
+        return True
     except OSError:
         return False
     for n in names:
@@ -4098,7 +4096,8 @@ def _update_note(cwd: str = "") -> None:
         return
     # a run without a user to read it (claude -p, the SDKs) leaves the week's note alone
     entry = os.getenv("CLAUDE_CODE_ENTRYPOINT", "")
-    if entry.startswith("sdk-") or entry == "mcp" or os.getenv("NULLCONE_UPDATE_NOTE", "").strip() == "0":
+    off = os.getenv("NULLCONE_UPDATE_NOTE", "").strip().lower() in ("0", "false", "no", "off")
+    if entry.startswith("sdk-") or entry == "mcp" or off:
         return
     # an installed copy lives at <plugins>/cache/<marketplace>/<plugin>/<version>; any other copy
     # (a checkout, --plugin-dir) is updated by whoever put it there
@@ -4134,7 +4133,10 @@ def _update_note(cwd: str = "") -> None:
             break
     if auto is None:
         auto = known.get("autoUpdate", False)         # off by default for a marketplace not Anthropic's
-    if auto is not False:
+    # these turn plugin auto-update off whatever the toggle says, so the toggle is no step to give
+    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not any(
+        _env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
+    if auto is not False and not (auto is True and not toggle):
         return
     mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
     mine = str(mine.get("version", ""))
@@ -4155,9 +4157,6 @@ def _update_note(cwd: str = "") -> None:
         except ValueError:
             pass
         news = "newer versions may be out"
-    # these turn plugin auto-update off whatever the toggle says, so it is no step to give
-    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not any(
-        os.getenv(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     _USER_NOTES.append(
         f"Nullcone {mine or 'here'} is from {_RELEASED} and {news}. Automatic updates are off for the "
         f"'{marketplace}' marketplace. "
@@ -4259,7 +4258,7 @@ def _block(hits: list[dict], context: str, note: str = "") -> None:
 # The server scores these rows "unverified", and validate_skill never blocks on an
 # unverified row — one report is a lead, not a verdict.
 
-_TELEMETRY = os.getenv("NULLCONE_TELEMETRY", "").strip().lower() in ("1", "true", "yes", "on")
+_TELEMETRY = _env_on("NULLCONE_TELEMETRY")
 _REPORTED = os.path.join(os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")),
                          "nullcone", "reported-skills")
 
