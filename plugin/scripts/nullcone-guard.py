@@ -290,8 +290,10 @@ def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str
 # Indicator extraction
 # ---------------------------------------------------------------------------
 
+# Both start on a character class, so the engine skips other text fast: a \b first cost 0.15 s each on
+# 4 MB of punctuation (task 1313).
 _RE_IPV4 = _LazyRe(
-    r'\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
+    r'(?=[0-9])\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
 )
 # At most 40 labels: unbounded, 100 KB of "a.a.a." outlasted the hook timeout, so the command ran (0.1.17).
 _RE_DOMAIN = _LazyRe(
@@ -348,7 +350,7 @@ def _domains(text: str):
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
 # HTTP:// is the same request, and so is http:/host (curl and browsers add the slash).
 _RE_URL = _LazyRe(r'(?:https?|wss?):/+[^\s\'"<>]+', re.I)
-_RE_SHA256 = _LazyRe(r'\b[a-fA-F0-9]{64}\b')
+_RE_SHA256 = _LazyRe(r'[a-fA-F0-9](?<![\w][a-fA-F0-9])[a-fA-F0-9]{63}\b')
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
 _URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
@@ -517,6 +519,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
         try:
             from urllib.parse import urlparse
             host = urlparse(_URL_PARTS_RE.sub(r"\1://\2\3\4", url, 1)).hostname or ""     # http:///host
+            host = host.rstrip(".")                     # host. is host
         except Exception:
             host = ""
         if host and host not in _SAFE_DOMAINS and not any(host.startswith(p) for p in _SAFE_IP_PREFIXES):
@@ -687,9 +690,11 @@ def _url_keys(url: str) -> list[str]:
         scheme, host, path, query = m.groups()
         host = unquote(host).lower()
         name, colon, port = host.rpartition(":") if ":" in host and (host.rpartition(":")[2].isdigit() or host.endswith(":")) else (host, "", "")
+        name = name.rstrip(".")                       # files.example.net. is files.example.net
         name = _ipv4(name) or name
         scheme = scheme.lower()
         default = _DEFAULT_PORTS.get(scheme)
+        query = "" if query == "?" else query           # /x? asks for /x
         path = _SLASHES_RE.sub("/", _dot_free(unquote(path))) + unquote(query)
         if not port or port.lstrip("0") == default:   # http://host:/x and :80 are http://host/x
             forms.append(f"{scheme}://{name}{path}")
@@ -706,13 +711,41 @@ def _url_keys(url: str) -> list[str]:
     return keys
 
 
+# Hosts where anybody can have a name: alice.github.io is Alice's, not GitHub's, and x.co.uk is
+# nobody's in particular. A listed one blocks only itself; the walk up from a name stops below it,
+# so one listed shared host never blocks every site under it (task 1313).
+_SHARED_HOSTS = frozenset({
+    "github.io", "gitlab.io", "bitbucket.io", "pages.dev", "workers.dev", "trycloudflare.com",
+    "ngrok.io", "ngrok.app", "ngrok-free.app", "ngrok-free.dev", "loca.lt", "serveo.net",
+    "netlify.app", "netlify.com", "vercel.app", "now.sh", "herokuapp.com", "herokudns.com",
+    "onrender.com", "fly.dev", "deno.dev", "glitch.me", "replit.app", "repl.co", "surge.sh",
+    "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "azurewebsites.net",
+    "cloudfront.net", "s3.amazonaws.com", "amazonaws.com", "blob.core.windows.net",
+    "web.core.windows.net", "duckdns.org", "no-ip.org", "ddns.net",
+    # second-level public suffixes, as co.uk
+    "co.uk", "org.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "ac.uk", "gov.uk", "sch.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "net.nz", "org.nz",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "co.kr", "or.kr", "co.in", "net.in", "org.in", "co.za", "org.za",
+    "co.il", "co.id", "co.th", "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.hk",
+    "com.tw", "com.sg", "com.my", "com.mx", "com.ar", "com.co", "com.tr", "com.ua", "com.pl",
+    "com.ru", "com.vn", "com.ph", "com.pk", "com.ng", "com.eg", "com.sa", "co.ke",
+})
+
+
 def _domain_keys(name: str) -> list[str]:
-    """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD."""
+    """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD
+    and never a shared host or anything above one."""
     if _RE_IPV4.fullmatch(name) or _ipv4(name):
         return [_value_hash("ip", _ipv4(name) or name)]
     labels = name.lower().split(".")
-    names = [".".join(labels[i:]) for i in range(max(len(labels) - 1, 1))]
-    return [_value_hash("domain", n) for i, n in enumerate(names) if not i or n not in _SAFE_DOMAINS]
+    keys = [_value_hash("domain", ".".join(labels))]
+    for i in range(1, len(labels) - 1):
+        parent = ".".join(labels[i:])
+        if parent in _SHARED_HOSTS:
+            break
+        if parent not in _SAFE_DOMAINS:
+            keys.append(_value_hash("domain", parent))
+    return keys
 
 
 def _forms(value: str, words: bool = True) -> list[str]:
@@ -729,7 +762,7 @@ def _forms(value: str, words: bool = True) -> list[str]:
     kind = _kind(bare)
     if kind == "url":
         return keys + _url_keys(bare)
-    if kind == "domain":
+    if kind in ("domain", "ip"):                      # 45.0.0.07 is 45.0.0.7
         return keys + _domain_keys(bare)
     return keys + [_value_hash(kind, bare)]
 
@@ -940,8 +973,13 @@ _GITHUB_FILE_RE = _LazyRe(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I
 _MAX_HOSTED = 50
 
 
+_HOSTED_LAST: list = [None, frozenset()]       # handle_bash and _extract_indicators read the same command
+
+
 def _hosted_links(text: str) -> set[str]:
     """Links on trusted publishing hosts, exactly as written in the text."""
+    if _HOSTED_LAST[0] is text:
+        return set(_HOSTED_LAST[1])
     links: set[str] = set()
     for n, m in enumerate(_HOSTED_RE.finditer(text)):
         if n >= 100_000:                  # megabytes of repeated links: stay inside the hook's time
@@ -952,6 +990,7 @@ def _hosted_links(text: str) -> set[str]:
             links.add(lead.group()[::-1] + m.group())
             if len(links) >= _MAX_HOSTED_FOUND:
                 break
+    _HOSTED_LAST[:] = text, frozenset(links)
     return links
 
 
