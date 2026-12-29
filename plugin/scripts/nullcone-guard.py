@@ -718,7 +718,7 @@ def _url_keys(url: str) -> list[str]:
 # (public-suffixes.txt, from scripts/update_tlds.py) and what it lacks, with the same rules: *.x
 # is every name directly under x, !y an exception to that.
 _OTHER_SUFFIXES = """
-*.devtunnels.ms amazonaws.com core.windows.net github.dev glitch.me herokudns.com netlify.com sch.uk
+*.devtunnels.ms amazonaws.com core.windows.net github.dev glitch.me herokudns.com netlify.com
 loca.lt serveo.net serveousercontent.com lhr.life a.pinggy.link a.free.pinggy.link loclx.io gitpod.io
 weebly.com squarespace.com 000webhostapp.com
 infinityfreeapp.com epizy.com rf.gd wuaze.com unaux.com ezyro.com 42web.io free.nf great-site.net
@@ -736,8 +736,8 @@ def _suffixes() -> frozenset:
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             rules += [line for line in text.splitlines() if line[:1] != "#"]
-        except (OSError, UnicodeError):               # the hand list still stops at the big ones
-            pass
+        except (OSError, UnicodeError):               # without the list any parent may be shared:
+            rules = ["*"]                             # only the name itself is looked up
         _SUFFIXES = frozenset(rules)
     return _SUFFIXES
 
@@ -749,7 +749,7 @@ def _shared(domain: str) -> bool:
     """Whether domain is a public suffix or shared host: co.uk, github.io, euw.devtunnels.ms, and
     elb.amazonaws.com, which has its customers' hosts directly under it (*.elb.amazonaws.com)."""
     rules = _suffixes()
-    return (domain in rules or "*." + domain in rules
+    return ("*" in rules or domain in rules or "*." + domain in rules
             or ("*." + domain.partition(".")[2] in rules and "!" + domain not in rules))
 
 

@@ -209,4 +209,12 @@ def test_the_update_script_keeps_star_and_exception_rules():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     text = "// c\ncom\nco.uk\n*.ck\n!www.ck\n\u5546\u696d.tw // note\n"
-    assert mod.psl_rules(text) == sorted(["co.uk", "*.ck", "!www.ck", "\u5546\u696d.tw", "xn--czrw28b.tw"])
+    assert mod.psl_rules(text) == sorted(["co.uk", "*.ck", "!www.ck", "xn--czrw28b.tw"])
+
+
+def test_without_the_suffix_file_only_the_name_itself_is_looked_up(monkeypatch):
+    monkeypatch.setattr(guard, "_SUFFIXES", None)
+    monkeypatch.setattr(guard.os.path, "join", lambda *a: "/nonexistent/public-suffixes.txt")
+    h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
+    assert guard._domain_keys("alice.github.io") == [h("alice.github.io")]
+    monkeypatch.setattr(guard, "_SUFFIXES", None)
