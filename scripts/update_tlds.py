@@ -5,10 +5,14 @@ The top-level endings from IANA go into nullcone-guard.py. The multi-part ending
 of the Public Suffix List (both parts, ICANN and private) go into plugin/scripts/public-suffixes.txt.
 
 Anyone who owns a domain can add it to the list's private part, and the guard stops looking up the
-domains above a listed suffix. So the rules added since the last public-suffixes.txt are printed and
-checked against the live Nullcone list: a rule whose domain, or a domain above it, is listed is held
-back (not written) and the script exits 1. It writes nothing if the live list cannot be asked."""
+domains above a listed suffix. The rules added since the last public-suffixes.txt are printed and
+checked against the live Nullcone list. A rule whose domain, or a domain above it, is listed is left out
+for review and the script exits 1. If the live list cannot be asked about a new rule, nothing is written.
+
+Rules the list dropped are printed too. To accept a rule that was left out, after a review, add its
+line to public-suffixes.txt by hand and run the script again: a rule already in the file is not asked."""
 import importlib.util
+import os
 import pathlib
 import re
 import sys
@@ -21,6 +25,9 @@ PSL_URL = "https://publicsuffix.org/list/public_suffix_list.dat"
 SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 GUARD = SCRIPTS / "nullcone-guard.py"
 SUFFIXES = SCRIPTS / "public-suffixes.txt"
+# A listed address from plugin/README.md's "Try it": if the live list has no row for it, the list
+# cannot be asked, and every rule would pass as "not listed".
+KNOWN = ("ip", "91.92.242.30")
 
 
 def fetch(url: str) -> str:
@@ -41,7 +48,7 @@ def tlds_update():
     new, n = re.subn(r'# IANA list, version \d+\.\n_IANA_TLDS = """\n.*?"""\n', lambda _: block, src, flags=re.S)
     if n != 1:
         raise SystemExit("marker not found in nullcone-guard.py")
-    return lambda: (GUARD.write_text(new), print(f"{len(tlds)} endings, version {version}"))
+    return GUARD, new, f"{len(tlds)} endings, version {version}"
 
 
 def psl_rules(text: str) -> list:
@@ -70,10 +77,9 @@ def _guard():
     return mod
 
 
-def is_listed(domain: str, guard) -> bool:
-    """Whether the live list has a row for domain (any row: a held-back rule only keeps the guard
-    looking up the domains above it, as it did before the rule existed). Exits if it cannot tell."""
-    url = f"{guard._API_URL}/v1/ioc?hash={guard._value_hash('domain', domain)}"
+def is_listed(domain: str, guard, kind: str = "domain") -> bool:
+    """Whether the live list has a row for domain. Exits if it cannot tell."""
+    url = f"{guard._API_URL}/v1/ioc?hash={guard._value_hash(kind, domain)}"
     req = urllib.request.Request(url, headers={"User-Agent": "nullcone-claude-code-plugin/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=15):
@@ -84,6 +90,12 @@ def is_listed(domain: str, guard) -> bool:
         raise SystemExit(f"live list check failed for {domain}: HTTP {e.code}; nothing written")
     except OSError as e:
         raise SystemExit(f"live list check failed for {domain}: {e}; nothing written")
+
+
+def check_live_list(guard):
+    """Exit unless the live list has a row for KNOWN: a wrong address answers 404 for everything."""
+    if not is_listed(KNOWN[1], guard, KNOWN[0]):
+        raise SystemExit(f"the live list at {guard._API_URL} has no row for {KNOWN[1]}; nothing written")
 
 
 def review_added(rules: list, old: set, listed) -> tuple:
@@ -119,26 +131,48 @@ def suffixes_update():
     least = int(re.search(r"^_MIN_SUFFIX_RULES = (\d+)", GUARD.read_text(), re.M).group(1))
     if len(rules) < least or not all(re.fullmatch(r"[*!]?[^\s*!/]+", r) for r in rules):
         raise SystemExit(f"unexpected Public Suffix List: {len(rules)} rules")
-    guard = _guard()
-    kept, held = review_added(rules, old_rules(), lambda d: is_listed(d, guard))
-    print(f"{len(kept) + len(held)} public suffix rules added since the last public-suffixes.txt:")
+    guard, old = _guard(), old_rules()
+    added = [r for r in rules if r not in old]
+    if any(r[0] != "!" for r in added):
+        check_live_list(guard)
+    kept, held = review_added(added, old, lambda d: is_listed(d, guard))
+    removed = sorted(old - set(rules), key=lambda r: (r[0] != "!", r))
+    print(f"{len(added)} public suffix rules added and {len(removed)} removed since the last public-suffixes.txt:")
     for rule in kept:
         print(f"  added      {rule}")
     for rule, hit in held:
-        print(f"  HELD BACK  {rule}  ({hit} is on the live list; review it before adding)")
+        print(f"  LEFT OUT   {rule}  ({hit} is on the live list; review it, then add the line by hand)")
+    for rule in removed:
+        note = "  (an exception rule: without it the guard looks up fewer domains; review it)" * (rule[0] == "!")
+        print(f"  removed    {rule}{note}")
     rules = [r for r in rules if r not in {r for r, _ in held}]
     version = re.search(r"VERSION: (\S+)", text)
     body = (f"# Public Suffix List (https://publicsuffix.org), under the Mozilla Public License 2.0"
             f" (https://mozilla.org/MPL/2.0/), {version.group(1) if version else 'no version'}."
             " Rules of two or more labels. Refresh with scripts/update_tlds.py.\n"
             + "\n".join(rules) + "\n# End of list.\n")
-    return lambda: (SUFFIXES.write_text(body, encoding="utf-8"), print(f"{len(rules)} public suffix rules")), held
+    return (SUFFIXES, body, f"{len(rules)} public suffix rules"), held
+
+
+def write_all(updates: list):
+    """Write each (path, text) to a temporary file beside it, then put them all in place: a failure
+    while writing leaves every file as it was."""
+    temps = []
+    try:
+        for path, text, _ in updates:
+            temps.append((path.with_name(path.name + ".tmp"), path))
+            temps[-1][0].write_text(text, encoding="utf-8")
+        for temp, path in temps:
+            os.replace(temp, path)
+    finally:
+        for temp, _ in temps:
+            temp.unlink(missing_ok=True)
+    for _, _, done in updates:
+        print(done)
 
 
 if __name__ == "__main__":
-    write_suffixes, held = suffixes_update()
-    writes = [tlds_update(), write_suffixes]          # both checked before either file is written
-    for write in writes:
-        write()
+    suffixes, held = suffixes_update()
+    write_all([tlds_update(), suffixes])          # both checked before either file is written
     if held:
-        sys.exit(f"{len(held)} rule(s) held back, not written: review them before the release")
+        sys.exit(f"{len(held)} rule(s) left out for review, the others written: review them before the release")

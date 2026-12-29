@@ -266,3 +266,27 @@ def test_the_update_script_writes_nothing_when_the_live_list_cannot_be_asked(mon
     monkeypatch.setattr(guard, "_API_URL", "http://127.0.0.1:9")
     with pytest.raises(SystemExit, match="nothing written"):
         mod.is_listed("evil.example", guard)
+
+
+def test_the_update_script_stops_when_the_live_list_has_no_row_for_the_known_entry(monkeypatch):
+    mod = _update_tlds()
+    assert mod.KNOWN[1] in (_P.parents[1] / "README.md").read_text()
+    asked = []
+    monkeypatch.setattr(mod, "is_listed", lambda d, g, kind="domain": asked.append((kind, d)) or False)
+    with pytest.raises(SystemExit, match="nothing written"):
+        mod.check_live_list(guard)
+    assert asked == [mod.KNOWN]
+
+
+def test_the_update_script_changes_no_file_when_a_write_fails(tmp_path, monkeypatch):
+    mod = _update_tlds()
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_text("old a"), b.write_text("old b")
+    real = mod.os.replace
+    monkeypatch.setattr(mod.os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("disk")) if d == b else real(s, d))
+    with pytest.raises(OSError):
+        mod.write_all([(b, "new b", ""), (a, "new a", "")])
+    assert (a.read_text(), b.read_text()) == ("old a", "old b") and sorted(tmp_path.iterdir()) == [a, b]
+    monkeypatch.undo()
+    mod.write_all([(a, "new a", ""), (b, "new b", "")])
+    assert (a.read_text(), b.read_text()) == ("new a", "new b") and sorted(tmp_path.iterdir()) == [a, b]
