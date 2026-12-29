@@ -110,9 +110,6 @@ def test_mcp_tools():
     assert main() == 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
 
 def test_own_tools_match_the_server():
     """The skipped names are exactly mcp__plugin_<plugin>_<server>__<tool> for this plugin's server."""
@@ -176,8 +173,10 @@ def test_own_tool_by_server_makes_no_lookups():
     assert not calls
 
 
-def test_main_passes_mcp_server(monkeypatch):
+def test_main_passes_mcp_server(monkeypatch, tmp_path):
     import json
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("NULLCONE_UPDATE_NOTE", "0")
     seen = []
     monkeypatch.setattr(guard, "handle_mcp", lambda *a, **k: seen.append((a, k)))
     server = {"name": "nullcone", "source": "user"}
@@ -190,3 +189,7 @@ def test_main_passes_mcp_server(monkeypatch):
             pass
         args, _ = seen.pop()
         assert args[4] == want
+
+
+if __name__ == "__main__":
+    sys.exit(main())
