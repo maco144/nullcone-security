@@ -732,17 +732,19 @@ def _suffixes() -> frozenset:
     if _SUFFIXES is None:
         rules = _OTHER_SUFFIXES.split()
         try:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
-            with open(path, encoding="utf-8") as f:
+            with open(_SUFFIX_FILE, encoding="utf-8") as f:
                 text = f.read()
             rules += [line for line in text.splitlines() if line[:1] != "#"]
         except (OSError, UnicodeError):               # without the list any parent may be shared:
             rules = ["*"]                             # only the name itself is looked up
+            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read, so domains above "
+                  "a name were not checked. Reinstalling the plugin restores it.")
         _SUFFIXES = frozenset(rules)
     return _SUFFIXES
 
 
 _SUFFIXES: Optional[frozenset] = None
+_SUFFIX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
 
 
 def _shared(domain: str) -> bool:
@@ -757,7 +759,13 @@ def _domain_keys(name: str) -> list[str]:
     """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD
     and never a shared host or anything above one."""
     if _RE_IPV4.fullmatch(name) or _ipv4(name):
-        return [_value_hash("ip", _ipv4(name) or name)]
+        keys = [_value_hash("ip", _ipv4(name) or name)]
+        parts = name.split(".")
+        if all(p.isdigit() for p in parts) and any(p[:1] == "0" and p != "0" for p in parts):
+            plain = _ipv4(".".join(p.lstrip("0") or "0" for p in parts))   # 45.0.0.010 read as decimal
+            if plain and _value_hash("ip", plain) not in keys:
+                keys.append(_value_hash("ip", plain))
+        return keys
     labels = name.lower().rstrip(".").split(".")
     keys = [_value_hash("domain", ".".join(labels))]
     for i in range(1, len(labels) - 1):
@@ -984,7 +992,7 @@ _HOSTED = ("github.com", "raw.githubusercontent.com", "gist.githubusercontent.co
 # the text before it checked separately, so a 4 MB command stays linear.
 # The lookahead lets the regex skip, at C speed, every character no host starts with (5x on 4 MB).
 _HOSTED_RE = _LazyRe(
-    r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
+    r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")\.?(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
 # The text before the host: an optional scheme and userinfo, after a character that cannot be part of
 # a host. No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
 # Read backwards from the host, so it is one anchored match, not a search from 270 start positions
@@ -1015,7 +1023,7 @@ def _hosted_forms(link: str) -> list[str]:
     """The URLs a corpus row for this link could have been stored under."""
     rest = re.sub(r"^https?://", "", link, flags=re.I)
     authority, _, path = rest.partition("/")
-    host = re.sub(r"^www\.|:\d+$", "", authority.rsplit("@", 1)[-1].lower())
+    host = re.sub(r"^www\.|:\d+$", "", authority.rsplit("@", 1)[-1].lower()).rstrip(".")   # github.com.
     path = path.rstrip("/.")
     forms = [f"{host}/{path}"]
     if host == "github.com" and path.endswith(".git"):

@@ -20,7 +20,8 @@ IP, DOMAIN, URL = "91.92.242.30", "evil.example", "http://files.example.net/x"
 LISTED = {hashlib.sha256(f"{k}:{v}".encode()).hexdigest(): (k, v) for k, v in
           [("ip", IP), ("ip", "45.0.0.7"), ("domain", DOMAIN), ("url", URL),
            ("url", "http://files.example.net/q?a=1&b=2"), ("url", "http://1.2.3.4:80/bins/x"),
-           ("url", "http://raw.githubusercontent.com/a/b/main/x.sh")]}
+           ("url", "http://raw.githubusercontent.com/a/b/main/x.sh"),
+           ("url", "https://raw.githubusercontent.com/a/b/main/x.sh")]}
 
 
 def stub(monkeypatch):
@@ -70,7 +71,8 @@ def run(monkeypatch, command, tool=guard.handle_bash, key="command"):
     # zero-padded octal parts, a name ending in a dot, an empty query
     "curl 45.0.0.07", "curl 45.00.0.7", "curl http://45.0.0.07/", "curl http://files.example.net./x",
     "curl 'http://files.example.net/x?'", "curl http://evil.example./", "curl http://91.92.242.30./",
-    "curl http://raw.githubusercontent.com./a/b/main/x.sh",
+    "curl http://raw.githubusercontent.com./a/b/main/x.sh", "curl https://github.com./a/b/raw/main/x.sh",
+    "curl https://www.github.com.:443/a/b/blob/main/x.sh", "curl 045.0.0.7", "curl http://045.0.0.7/",
 ])
 def test_other_spellings_block(monkeypatch, command):
     assert run(monkeypatch, command) == 2
@@ -214,7 +216,8 @@ def test_the_update_script_keeps_star_and_exception_rules():
 
 def test_without_the_suffix_file_only_the_name_itself_is_looked_up(monkeypatch):
     monkeypatch.setattr(guard, "_SUFFIXES", None)
-    monkeypatch.setattr(guard.os.path, "join", lambda *a: "/nonexistent/public-suffixes.txt")
+    monkeypatch.setattr(guard, "_SUFFIX_FILE", "/nonexistent/public-suffixes.txt")
+    monkeypatch.setattr(guard, "_NOTES", [])
     h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
     assert guard._domain_keys("alice.github.io") == [h("alice.github.io")]
-    monkeypatch.setattr(guard, "_SUFFIXES", None)
+    assert any("public-suffixes.txt could not be read" in n for n in guard._NOTES)
