@@ -289,5 +289,7 @@ def test_the_update_script_changes_no_file_when_a_write_fails(tmp_path, monkeypa
             mod.write_all(order)
         assert (a.read_text(), b.read_text()) == ("old a", "old b") and sorted(tmp_path.iterdir()) == [a, b]
     monkeypatch.undo()
+    a.chmod(0o755)
     mod.write_all([(a, "new a", ""), (b, "new b", "")])
+    assert a.stat().st_mode & 0o777 == 0o755  # the guard stays executable
     assert (a.read_text(), b.read_text()) == ("new a", "new b") and sorted(tmp_path.iterdir()) == [a, b]

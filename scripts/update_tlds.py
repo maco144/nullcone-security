@@ -4,10 +4,9 @@
 The top-level endings from IANA go into nullcone-guard.py. The multi-part endings and shared hosts
 of the Public Suffix List (both parts, ICANN and private) go into plugin/scripts/public-suffixes.txt.
 
-Anyone who owns a domain can add it to the list's private part, and the guard stops looking up the
-domains above a listed suffix. The rules added since the last public-suffixes.txt are printed and
-checked against the live Nullcone list. A rule whose domain, or a domain above it, is listed is left out
-for review and the script exits 1. If the live list cannot be asked about a new rule, nothing is written.
+The rules added since the last public-suffixes.txt are printed and checked against the live Nullcone
+list. A rule whose domain, or a domain above it, is listed is left out for review and the script exits
+1. If the live list cannot be asked about a new rule, nothing is written.
 
 Rules the list dropped are printed too. To accept a rule that was left out, after a review, add its
 line to public-suffixes.txt by hand and run the script again: a rule already in the file is not asked."""
@@ -15,6 +14,7 @@ import importlib.util
 import os
 import pathlib
 import re
+import shutil
 import sys
 import textwrap
 import urllib.error
@@ -25,8 +25,7 @@ PSL_URL = "https://publicsuffix.org/list/public_suffix_list.dat"
 SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 GUARD = SCRIPTS / "nullcone-guard.py"
 SUFFIXES = SCRIPTS / "public-suffixes.txt"
-# A listed address from plugin/README.md's "Try it": if the live list has no row for it, the list
-# cannot be asked, and every rule would pass as "not listed".
+# A listed address from plugin/README.md's "Try it", asked first to see that the live list answers.
 KNOWN = ("ip", "91.92.242.30")
 
 
@@ -93,15 +92,14 @@ def is_listed(domain: str, guard, kind: str = "domain") -> bool:
 
 
 def check_live_list(guard):
-    """Exit unless the live list has a row for KNOWN: a wrong address answers 404 for everything."""
+    """Exit unless the live list has a row for KNOWN."""
     if not is_listed(KNOWN[1], guard, KNOWN[0]):
         raise SystemExit(f"the live list at {guard._API_URL} has no row for {KNOWN[1]}; nothing written")
 
 
 def review_added(rules: list, old: set, listed) -> tuple:
-    """Split the rules not in old into (kept, held). An exception rule (!x) only brings lookups back,
-    so it is kept unasked; any other rule is held if its domain or one above it, short of the
-    top-level ending, is listed. held is [(rule, listed domain)]."""
+    """Split the rules not in old into (kept, held). An exception rule (!x) is kept unasked; any
+    other rule is held if its domain or one above it, short of the top-level ending, is listed. held is [(rule, listed domain)]."""
     kept, held = [], []
     for rule in rules:
         if rule in old:
@@ -143,7 +141,7 @@ def suffixes_update():
     for rule, hit in held:
         print(f"  LEFT OUT   {rule}  ({hit} is on the live list; review it, then add the line by hand)")
     for rule in removed:
-        note = "  (an exception rule: without it the guard looks up fewer domains; review it)" * (rule[0] == "!")
+        note = "  (an exception rule; review it)" * (rule[0] == "!")
         print(f"  removed    {rule}{note}")
     rules = [r for r in rules if r not in {r for r, _ in held}]
     version = re.search(r"VERSION: (\S+)", text)
@@ -162,6 +160,7 @@ def write_all(updates: list):
         for path, text, _ in updates:
             temps.append((path.with_name(path.name + ".tmp"), path))
             temps[-1][0].write_text(text, encoding="utf-8")
+            shutil.copymode(path, temps[-1][0])
         for temp, path in temps:
             old = path.read_bytes()
             os.replace(temp, path)
