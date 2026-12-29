@@ -319,5 +319,50 @@ def test_those_variables_mean_off_even_with_the_toggle_on(tmp_path, monkeypatch,
     assert "/plugin, Marketplaces" not in text and "claude plugin update nullcone@nullcone" in text
     for p in (tmp_path / "data").iterdir():
         p.unlink()
-    monkeypatch.setenv(name, "0")
-    assert not note(guard), "set to 0 they turn nothing off"
+    if name != "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":
+        monkeypatch.setenv(name, "0")
+        assert not note(guard), "set to 0 they turn nothing off"
+
+
+@pytest.mark.parametrize("value", ["0", "false", " "])
+def test_any_non_empty_nonessential_traffic_value_means_off(tmp_path, monkeypatch, value):
+    guard = install(tmp_path, monkeypatch, auto=True)
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", value)
+    [text] = note(guard)
+    assert "/plugin, Marketplaces" not in text and "claude plugin update nullcone@nullcone" in text
+
+
+def test_an_empty_nonessential_traffic_value_is_not_set(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch, auto=True)
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "")
+    assert not note(guard)
+
+
+def test_a_drop_in_folder_that_cant_be_listed_gives_no_note(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch, listed="0.1.31")
+    drop = tmp_path / "managed" / "managed-settings.d"
+    drop.mkdir()
+    listdir = os.listdir
+
+    def refuse(path):
+        if os.fspath(path) == str(drop):
+            raise PermissionError(path)
+        return listdir(path)
+
+    monkeypatch.setattr(guard.os, "listdir", refuse)
+    assert guard._managed_settings() is None
+    assert not note(guard)
+
+
+def test_a_drop_in_path_that_is_not_a_folder_gives_no_note(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch, listed="0.1.31")
+    (tmp_path / "managed" / "managed-settings.d").write_text("{}")
+    assert guard._managed_settings() is None
+    assert not note(guard)
+
+
+def test_a_missing_drop_in_folder_reads_as_empty(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch, listed="0.1.31")
+    assert [pathlib.Path(f).name for f in guard._managed_settings()] == ["managed-settings.json"]
+    [text] = note(guard)
+    assert "0.1.31 is out" in text
