@@ -3865,6 +3865,13 @@ def handle_write_edit(tool_input: dict) -> None:
 # (a url/endpoint/host-shaped key, a value that is nothing but a URL) or in a command/code
 # field (classified like a Bash command). Free text (queries, notes, document bodies) only
 # MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
+# They are known by their exact full names (plugin "nullcone", server "nullcone" in .mcp.json,
+# tools in mcp-server.py); any other name, however close, is checked like any MCP tool.
+
+_OWN_MCP_TOOLS = frozenset(
+    "mcp__plugin_nullcone_nullcone__" + t
+    for t in ("lookup_ioc", "recent_threats", "search_by_type", "get_stats", "poll_since", "submit_ioc")
+)
 
 _MCP_DEST_KEY = _LazyRe(
     r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
@@ -3930,7 +3937,7 @@ def _mcp_split(tool_input: dict):
 
 
 def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "") -> None:
-    if not isinstance(tool_input, dict) or "nullcone" in tool_name.lower():
+    if not isinstance(tool_input, dict) or tool_name in _OWN_MCP_TOOLS:
         return
     _SHLEX_SPENT[0] = 0
     # 0.1.11: a command/code field that would load or run a poisoned artifact. Shell fields are

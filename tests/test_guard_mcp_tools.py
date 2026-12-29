@@ -66,7 +66,17 @@ CASES = [
      "document body mentions"),
     ("mcp__playwright__browser_navigate", {"url": f"https://{LOW}/"}, "note", "unverified: reach is noted"),
     ("mcp__plugin_nullcone_nullcone__lookup_ioc", {"value": URL}, "pass", "Nullcone's own tools are skipped"),
-    ("mcp__nullcone__submit_ioc", {"value": DOM, "url": URL}, "pass", "Nullcone's own tools are skipped"),
+    ("mcp__plugin_nullcone_nullcone__submit_ioc", {"ioc_type": "url", "value": URL}, "pass", "own tool"),
+    # Only the exact full names of the plugin's own server are skipped; look-alikes are checked.
+    ("mcp__nullcone__lookup_ioc", {"value": URL}, "block", "a server merely named nullcone"),
+    ("mcp__nullcone-fetch__fetch", {"url": URL}, "block", "nullcone in the server name"),
+    ("mcp__fetch__nullcone_fetch", {"url": URL}, "block", "nullcone in the tool name"),
+    ("mcp__plugin_nullcone_nullcone__fetch", {"url": URL}, "block", "not one of the server's tools"),
+    ("mcp__plugin_nullcone_nullcone__lookup_ioc_x", {"value": URL}, "block", "longer tool name"),
+    ("mcp__plugin_other_nullcone__lookup_ioc", {"value": URL}, "block", "another plugin's server"),
+    ("mcp__plugin_nullcone_other__lookup_ioc", {"value": URL}, "block", "another server in the plugin"),
+    ("MCP__PLUGIN_NULLCONE_NULLCONE__LOOKUP_IOC", {"value": URL}, "block", "names are exact, not case-folded"),
+    ("mcp__plugin_nullcone_nullcone__lookup_ioc ", {"value": URL}, "block", "trailing space"),
     ("mcp__fetch__fetch", {"url": "https://docs.example.org/page"}, "pass", "clean URL passes"),
 ]
 
@@ -79,7 +89,7 @@ def main() -> int:
             fails.append(f"{tool} {inp}: expected {want}, got {got} ({why})")
     # Nullcone's own tools make no lookups at all.
     calls.clear()
-    run("mcp__nullcone__lookup_ioc", {"value": URL})
+    run("mcp__plugin_nullcone_nullcone__lookup_ioc", {"value": URL})
     if calls:
         fails.append(f"nullcone tool made lookups: {calls}")
     # Free-text lookups are capped; a reaching value is checked even past the cap.
@@ -102,3 +112,18 @@ def test_mcp_tools():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_own_tools_match_the_server():
+    """The skipped names are exactly mcp__plugin_<plugin>_<server>__<tool> for this plugin's server."""
+    import json
+    plugin = os.path.join(os.path.dirname(__file__), "..", "plugin")
+    with open(os.path.join(plugin, ".claude-plugin", "plugin.json")) as f:
+        name = json.load(f)["name"]
+    with open(os.path.join(plugin, ".mcp.json")) as f:
+        servers = list(json.load(f)["mcpServers"])
+    srv_spec = importlib.util.spec_from_file_location("nullcone_mcp", os.path.join(plugin, "scripts", "mcp-server.py"))
+    srv = importlib.util.module_from_spec(srv_spec)
+    srv_spec.loader.exec_module(srv)
+    assert len(servers) == 1
+    assert guard._OWN_MCP_TOOLS == {f"mcp__plugin_{name}_{servers[0]}__{t}" for t in srv.TOOLS}
