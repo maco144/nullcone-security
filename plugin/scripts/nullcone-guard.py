@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import urllib.parse         # urllib.request (+ ssl, http.client, email) is ~30 ms: imported only where used
@@ -229,14 +230,21 @@ def _note(text: str, allowed: str = "") -> None:
     print(text, file=sys.stderr)
 
 
+_USER_NOTES: list[str] = []       # for the user only, not Claude: _update_note
+
+
 def _deliver_notes(event: str) -> None:
-    if not _NOTES:
-        return
-    text = "\n\n".join(f"{n}\n{a}" if a else n for n, a in zip(_NOTES, _ALLOWED))
-    if event == "PreSkillShellCommand":       # takes no additionalContext: tell the user instead
-        print(json.dumps({"systemMessage": text}))
-    else:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    out, user = {}, list(_USER_NOTES)
+    if _NOTES:
+        text = "\n\n".join(f"{n}\n{a}" if a else n for n, a in zip(_NOTES, _ALLOWED))
+        if event == "PreSkillShellCommand":   # takes no additionalContext: tell the user instead
+            user.insert(0, text)
+        else:
+            out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": text}
+    if user:
+        out["systemMessage"] = "\n\n".join(user)
+    if out:
+        print(json.dumps(out))
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +299,7 @@ def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str
 # ---------------------------------------------------------------------------
 
 # Both start on a character class, so the engine skips other text fast: a \b first cost 0.15 s each on
-# 4 MB of punctuation (task 1313).
+# 4 MB of punctuation.
 _RE_IPV4 = _LazyRe(
     r'(?=[0-9])\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
 )
@@ -601,7 +609,7 @@ def _check_all(indicators: dict[str, set[str]]) -> list[dict]:
     return hits
 
 
-# Other spellings of a listed value (task 1175). A resolver reads 1549595166, 0x5b.0x5c.0xf2.0x1e and
+# Other spellings of a listed value. A resolver reads 1549595166, 0x5b.0x5c.0xf2.0x1e and
 # 0133.0134.0362.036 as 91.92.242.30; a shell turns ev''il.example and ev\\il.example into evil.example;
 # x.evil.example is on evil.example's servers; HTTP://, //, #frag and %xx change nothing a server sees.
 # Only hashes of these forms leave the machine, as for every lookup. A one-label parent (a TLD) never.
@@ -714,7 +722,7 @@ def _url_keys(url: str) -> list[str]:
 
 # Hosts where anybody can have a name: alice.github.io is Alice's, not GitHub's, and x.co.uk is
 # nobody's in particular. A listed one blocks only itself; the walk up from a name stops below it,
-# so one listed shared host never blocks every site under it (task 1313). The Public Suffix List
+# so one listed shared host never blocks every site under it. The Public Suffix List
 # (public-suffixes.txt, from scripts/update_tlds.py) and what it lacks, with the same rules: *.x
 # is every name directly under x, !y an exception to that.
 _OTHER_SUFFIXES = """
@@ -734,16 +742,21 @@ def _suffixes() -> frozenset:
         try:
             with open(_SUFFIX_FILE, encoding="utf-8") as f:
                 text = f.read()
-            rules += [line for line in text.splitlines() if line[:1] != "#"]
-        except (OSError, UnicodeError):               # without the list any parent may be shared:
+            listed = [line for line in text.splitlines() if line and line[:1] != "#"]
+            if len(listed) < _MIN_SUFFIX_RULES or not text.endswith(_SUFFIX_END):
+                raise ValueError("empty or cut off")  # a short list would let co.uk and the like be looked up
+            rules += listed
+        except (OSError, ValueError):                 # without the list any parent may be shared:
             rules = ["*"]                             # only the name itself is looked up
-            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read, so domains above "
-                  "a name were not checked. Reinstalling the plugin restores it.")
+            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read or is incomplete, so "
+                  "domains above a name were not checked. Reinstalling the plugin restores it.")
         _SUFFIXES = frozenset(rules)
     return _SUFFIXES
 
 
 _SUFFIXES: Optional[frozenset] = None
+_SUFFIX_END = "\n# End of list.\n"                  # scripts/update_tlds.py writes it last
+_MIN_SUFFIX_RULES = 8000                           # the list has ~9,200; scripts/update_tlds.py checks the same
 _SUFFIX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
 
 
@@ -3974,6 +3987,184 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
     _warn_mentions([h for h in hits if h["value"] not in reached])
 
 
+# ---------------------------------------------------------------------------
+# Updates: a note to the user, at most once a week, when this copy is old and won't update itself
+# ---------------------------------------------------------------------------
+#
+# WHY: Claude Code auto-updates plugins only from marketplaces with auto-update on, which is off by
+# default for one that isn't Anthropic's (code.claude.com/docs/en/plugins/loading#when-auto-update-runs).
+# On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out. Everything here is read on this machine,
+# from the files that docs page names; nothing is sent anywhere. When a fact can't be read, no note.
+
+_RELEASED = "2026-12-29"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
+_OLD_DAYS = 14                    # an install this old may have missed releases
+_NOTE_EVERY_DAYS = 7
+_READ_MAX = 5 * 1024 * 1024
+_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_STAMP = "update-note-"
+_UNREADABLE = None
+
+
+def _days_since(day: str) -> float:
+    return (time.time() - time.mktime(time.strptime(day[:10], "%Y-%m-%d"))) / 86400
+
+
+def _read_json(path: str):
+    """{} when there is no such file; _UNREADABLE (None) when it is there but not a regular file of
+    5 MB at most holding a JSON object. O_NONBLOCK: opening a FIFO must not hang the prompt."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return _UNREADABLE
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _READ_MAX:
+            return _UNREADABLE
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(_READ_MAX + 1)
+        data = json.loads(raw.decode("utf-8-sig")) if len(raw) <= _READ_MAX else None
+        return data if isinstance(data, dict) else _UNREADABLE
+    except (OSError, ValueError):
+        return _UNREADABLE
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _env_on(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_MANAGED_DIR = {"darwin": "/Library/Application Support/ClaudeCode",
+                "win32": r"C:\Program Files\ClaudeCode"}.get(sys.platform, "/etc/claude-code")
+
+
+def _managed_settings() -> list:
+    """Managed settings files, strongest first: drop-ins merge over managed-settings.json, later
+    names winning. MDM and server-managed settings aren't files we can read."""
+    base = _MANAGED_DIR
+    try:
+        drop = sorted((n for n in os.listdir(os.path.join(base, "managed-settings.d"))
+                       if n.endswith(".json") and not n.startswith(".")), reverse=True)
+    except OSError:
+        drop = []
+    return [os.path.join(base, "managed-settings.d", n) for n in drop] + [os.path.join(base, "managed-settings.json")]
+
+
+def _claim_week(folder: str) -> bool:
+    """True for the one call that may show this week's note. A stamp from the last 7 days, or this
+    ISO week's file already there, says no; O_CREAT|O_EXCL makes the claim atomic across sessions.
+    A stamp dated in the future counts as expired (a clock set back must not silence it for good)."""
+    now, week = time.time(), _STAMP + time.strftime("%G-W%V")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        names = [n for n in os.listdir(folder) if n.startswith(_STAMP) or n == "update-note"]
+    except OSError:
+        return False
+    for n in names:
+        try:
+            if 0 <= now - os.stat(os.path.join(folder, n)).st_mtime < _NOTE_EVERY_DAYS * 86400:
+                return False
+        except OSError:
+            pass
+    try:
+        os.close(os.open(os.path.join(folder, week), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:                           # claimed by another session, or a future stamp
+        try:                                          # future-dated: a second file, made the same way,
+            if os.stat(os.path.join(folder, week)).st_mtime - now <= 60:     # takes the week
+                return False
+            os.close(os.open(os.path.join(folder, week + "-again"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except OSError:
+            return False
+        return True
+    except OSError:
+        return False
+    for n in names:
+        if n != week:
+            try:
+                os.remove(os.path.join(folder, n))
+            except OSError:
+                pass
+    return True
+
+
+def _update_note(cwd: str = "") -> None:
+    if _days_since(_RELEASED) < _OLD_DAYS:            # the usual case: no file is touched
+        return
+    # a run without a user to read it (claude -p, the SDKs) leaves the week's note alone
+    entry = os.getenv("CLAUDE_CODE_ENTRYPOINT", "")
+    off = os.getenv("NULLCONE_UPDATE_NOTE", "").strip().lower() in ("0", "false", "no", "off")
+    if entry.startswith("sdk-") or entry == "mcp" or off:
+        return
+    # an installed copy lives at <plugins>/cache/<marketplace>/<plugin>/<version>; any other copy
+    # (a checkout, --plugin-dir) is updated by whoever put it there
+    plugin = os.path.basename(os.path.dirname(_PLUGIN_ROOT))
+    cache, marketplace = os.path.split(os.path.dirname(os.path.dirname(_PLUGIN_ROOT)))
+    if os.path.basename(cache) != "cache":
+        return
+    plugins = os.path.dirname(cache)
+    if os.getenv("CLAUDE_CODE_PLUGIN_SEED_DIR"):     # an admin's seed folder: its owner updates it
+        return
+    data = os.getenv("CLAUDE_PLUGIN_DATA") or os.path.join(
+        os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")), "nullcone")
+    if not _claim_week(data):                         # claimed whatever comes next: files are read
+        return                                        # once a week at most, never once a prompt
+    known = _read_json(os.path.join(plugins, "known_marketplaces.json"))
+    known = known.get(marketplace) if known else None
+    if not isinstance(known, dict):                   # no entry read: nothing to say about it
+        return
+    config = os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    settings = _managed_settings()
+    if cwd:
+        settings += [os.path.join(cwd, ".claude", n) for n in ("settings.local.json", "settings.json")]
+    settings.append(os.path.join(config, "settings.json"))
+    auto = None
+    for f in settings:                                # Claude Code's order, then the toggle
+        d = _read_json(f)
+        if d is _UNREADABLE:
+            return                                    # it may turn updates on: don't guess
+        d = d.get("extraKnownMarketplaces")
+        d = d.get(marketplace) if isinstance(d, dict) else None
+        if isinstance(d, dict) and isinstance(d.get("autoUpdate"), bool):
+            auto = d["autoUpdate"]
+            break
+    if auto is None:
+        auto = known.get("autoUpdate", False)         # off by default for a marketplace not Anthropic's
+    # these turn plugin auto-update off whatever the toggle says, so the toggle is no step to give
+    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not any(
+        _env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
+    if auto is not False and not (auto is True and not toggle):
+        return
+    mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
+    mine = str(mine.get("version", ""))
+    where = known.get("installLocation")
+    listed = (_read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) or {}) \
+        if isinstance(where, str) and os.path.isabs(where) else {}
+    entries = listed.get("plugins")
+    newer = next((str(p.get("version", "")) for p in (entries if isinstance(entries, list) else [])
+                  if isinstance(p, dict) and p.get("name") == plugin), "")
+    _as_tuple = lambda v: tuple(int(n) for n in v.split(".")) if re.fullmatch(r"\d+(\.\d+)*", v) else ()
+    if _as_tuple(newer) > _as_tuple(mine):
+        news = f"{newer} is out"
+    else:
+        refreshed = str(known.get("lastUpdated", ""))
+        try:
+            if _days_since(refreshed) < _OLD_DAYS:    # the listing is fresh and has nothing newer
+                return
+        except ValueError:
+            pass
+        news = "newer versions may be out"
+    _USER_NOTES.append(
+        f"Nullcone {mine or 'here'} is from {_RELEASED} and {news}. Automatic updates are off for the "
+        f"'{marketplace}' marketplace. "
+        + (f"To turn them on: /plugin, Marketplaces, {marketplace}, auto-update. " if toggle else "")
+        + f"To update now: claude plugin update {plugin}@{marketplace}, then /reload-plugins. "
+        f"(Shown at most once a week; NULLCONE_UPDATE_NOTE=0 turns this off.)")
+
+
 def handle_prompt_submit(data: dict) -> None:
     prompt = data.get("prompt", "")
     if not prompt or len(prompt) < 15:
@@ -4067,7 +4258,7 @@ def _block(hits: list[dict], context: str, note: str = "") -> None:
 # The server scores these rows "unverified", and validate_skill never blocks on an
 # unverified row — one report is a lead, not a verdict.
 
-_TELEMETRY = os.getenv("NULLCONE_TELEMETRY", "").strip().lower() in ("1", "true", "yes", "on")
+_TELEMETRY = _env_on("NULLCONE_TELEMETRY")
 _REPORTED = os.path.join(os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")),
                          "nullcone", "reported-skills")
 
@@ -4176,6 +4367,7 @@ def main():
     _SHLEX_SPENT[0] = 0
     _NOTES.clear()
     _ALLOWED.clear()
+    _USER_NOTES.clear()
     for text in _SETTING_NOTES:
         _note(text)
     try:
@@ -4211,6 +4403,10 @@ def main():
                             on_block=lambda blocked: _safe_report(data, blocked),
                             cwd=cwd, session_id=session_id)
         elif event == "UserPromptSubmit":
+            try:                                # never in the way of the prompt check
+                _update_note(cwd)
+            except Exception:
+                pass
             handle_prompt_submit(data)
     except Exception as e:
         if event == "PreSkillShellCommand":

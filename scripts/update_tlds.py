@@ -61,12 +61,14 @@ def suffixes_update():
     if "===BEGIN ICANN DOMAINS===" not in text or "===BEGIN PRIVATE DOMAINS===" not in text:
         raise SystemExit("unexpected Public Suffix List: a part is missing")
     rules = psl_rules(text)
-    if len(rules) < 8000 or not all(re.fullmatch(r"[*!]?[^\s*!/]+", r) for r in rules):
+    least = int(re.search(r"^_MIN_SUFFIX_RULES = (\d+)", GUARD.read_text(), re.M).group(1))
+    if len(rules) < least or not all(re.fullmatch(r"[*!]?[^\s*!/]+", r) for r in rules):
         raise SystemExit(f"unexpected Public Suffix List: {len(rules)} rules")
     version = re.search(r"VERSION: (\S+)", text)
-    body = (f"# Public Suffix List (publicsuffix.org, MPL 2.0), {version.group(1) if version else 'no version'}."
+    body = (f"# Public Suffix List (https://publicsuffix.org), under the Mozilla Public License 2.0"
+            f" (https://mozilla.org/MPL/2.0/), {version.group(1) if version else 'no version'}."
             " Rules of two or more labels. Refresh with scripts/update_tlds.py.\n"
-            + "\n".join(rules) + "\n")
+            + "\n".join(rules) + "\n# End of list.\n")
     return lambda: (SUFFIXES.write_text(body, encoding="utf-8"), print(f"{len(rules)} public suffix rules"))
 
 
