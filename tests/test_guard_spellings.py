@@ -19,7 +19,8 @@ guard._TLDS |= {"example"}
 IP, DOMAIN, URL = "91.92.242.30", "evil.example", "http://files.example.net/x"
 LISTED = {hashlib.sha256(f"{k}:{v}".encode()).hexdigest(): (k, v) for k, v in
           [("ip", IP), ("ip", "45.0.0.7"), ("domain", DOMAIN), ("url", URL),
-           ("url", "http://files.example.net/q?a=1&b=2"), ("url", "http://1.2.3.4:80/bins/x")]}
+           ("url", "http://files.example.net/q?a=1&b=2"), ("url", "http://1.2.3.4:80/bins/x"),
+           ("url", "http://raw.githubusercontent.com/a/b/main/x.sh")]}
 
 
 def stub(monkeypatch):
@@ -69,6 +70,7 @@ def run(monkeypatch, command, tool=guard.handle_bash, key="command"):
     # zero-padded octal parts, a name ending in a dot, an empty query
     "curl 45.0.0.07", "curl 45.00.0.7", "curl http://45.0.0.07/", "curl http://files.example.net./x",
     "curl 'http://files.example.net/x?'", "curl http://evil.example./", "curl http://91.92.242.30./",
+    "curl http://raw.githubusercontent.com./a/b/main/x.sh",
 ])
 def test_other_spellings_block(monkeypatch, command):
     assert run(monkeypatch, command) == 2
@@ -170,6 +172,7 @@ def test_a_listed_site_on_a_shared_host_blocks_names_under_it(monkeypatch):
 def test_no_shared_host_or_anything_above_it_is_looked_up(monkeypatch):
     asked = stub(monkeypatch)
     guard.handle_bash({"command": "grep a.b.alice.github.io shop.example.co.uk log"})
+    asked += [k for k in guard._forms("alice.github.io.")]
     h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
     assert {h("b.alice.github.io"), h("alice.github.io"), h("example.co.uk")} <= set(asked)
     assert not {h("github.io"), h("co.uk"), h("io"), h("uk")} & set(asked)

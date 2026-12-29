@@ -350,7 +350,7 @@ def _domains(text: str):
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
 # HTTP:// is the same request, and so is http:/host (curl and browsers add the slash).
 _RE_URL = _LazyRe(r'(?:https?|wss?):/+[^\s\'"<>]+', re.I)
-_RE_SHA256 = _LazyRe(r'[a-fA-F0-9](?<![\w][a-fA-F0-9])[a-fA-F0-9]{63}\b')
+_RE_SHA256 = _LazyRe(r'[a-fA-F0-9](?<![\w][a-fA-F0-9])[a-fA-F0-9]{63}\b')   # \b[a-fA-F0-9]{64}\b
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
 _URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
@@ -507,7 +507,8 @@ def _no_indicators() -> dict[str, set[str]]:
     return {"ip": set(), "domain": set(), "url": set(), "hash": set(), "word": set()}
 
 
-def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> dict[str, set[str]]:
+def _extract_indicators(text: str, shell: bool = False, words: bool = True,
+                        hosted: Optional[set[str]] = None) -> dict[str, set[str]]:
     """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL,
     and a quote or backslash inside a word can hide a name. Values are kept as written."""
     ind = _no_indicators()
@@ -519,11 +520,11 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
         try:
             from urllib.parse import urlparse
             host = urlparse(_URL_PARTS_RE.sub(r"\1://\2\3\4", url, 1)).hostname or ""     # http:///host
-            host = host.rstrip(".")                     # host. is host
         except Exception:
             host = ""
         if host and host not in _SAFE_DOMAINS and not any(host.startswith(p) for p in _SAFE_IP_PREFIXES):
             ind["url"] |= _url_spellings(url, shell)
+            host = host.rstrip(".")                     # host. is host; github.com. is not trusted
             if _RE_DOMAIN.fullmatch(host):
                 ind["domain"].add(host)
             elif (ip := _ipv4(host)) and not ip.startswith(_SAFE_IP_PREFIXES):
@@ -539,7 +540,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
 
     # private-repo.git in a GitHub link is not a domain, and must not be sent as one.
     names = text
-    for link in sorted(_hosted_links(text), key=len, reverse=True):
+    for link in sorted(_hosted_links(text) if hosted is None else hosted, key=len, reverse=True):
         names = names.replace(link, " ")
     names = _strip_userinfo(names)
     for m in _domains(names):
@@ -720,8 +721,8 @@ _SHARED_HOSTS = frozenset({
     "netlify.app", "netlify.com", "vercel.app", "now.sh", "herokuapp.com", "herokudns.com",
     "onrender.com", "fly.dev", "deno.dev", "glitch.me", "replit.app", "repl.co", "surge.sh",
     "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "azurewebsites.net",
-    "cloudfront.net", "s3.amazonaws.com", "amazonaws.com", "blob.core.windows.net",
-    "web.core.windows.net", "duckdns.org", "no-ip.org", "ddns.net",
+    "cloudfront.net", "s3.amazonaws.com", "amazonaws.com", "core.windows.net",
+    "azurestaticapps.net", "azureedge.net", "r2.dev", "github.dev", "webflow.io", "wixsite.com", "duckdns.org", "no-ip.org", "ddns.net",
     # second-level public suffixes, as co.uk
     "co.uk", "org.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "ac.uk", "gov.uk", "sch.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "net.nz", "org.nz",
@@ -737,7 +738,7 @@ def _domain_keys(name: str) -> list[str]:
     and never a shared host or anything above one."""
     if _RE_IPV4.fullmatch(name) or _ipv4(name):
         return [_value_hash("ip", _ipv4(name) or name)]
-    labels = name.lower().split(".")
+    labels = name.lower().rstrip(".").split(".")
     keys = [_value_hash("domain", ".".join(labels))]
     for i in range(1, len(labels) - 1):
         parent = ".".join(labels[i:])
@@ -762,7 +763,9 @@ def _forms(value: str, words: bool = True) -> list[str]:
     kind = _kind(bare)
     if kind == "url":
         return keys + _url_keys(bare)
-    if kind in ("domain", "ip"):                      # 45.0.0.07 is 45.0.0.7
+    if kind == "ip":                                  # 45.0.0.07 is 45.0.0.7 too
+        return keys + [_value_hash(kind, bare)] + _domain_keys(bare)
+    if kind == "domain":
         return keys + _domain_keys(bare)
     return keys + [_value_hash(kind, bare)]
 
@@ -973,13 +976,8 @@ _GITHUB_FILE_RE = _LazyRe(r"github\.com/([^/]+)/([^/]+)/(?:raw|blob)/(.+)", re.I
 _MAX_HOSTED = 50
 
 
-_HOSTED_LAST: list = [None, frozenset()]       # handle_bash and _extract_indicators read the same command
-
-
 def _hosted_links(text: str) -> set[str]:
     """Links on trusted publishing hosts, exactly as written in the text."""
-    if _HOSTED_LAST[0] is text:
-        return set(_HOSTED_LAST[1])
     links: set[str] = set()
     for n, m in enumerate(_HOSTED_RE.finditer(text)):
         if n >= 100_000:                  # megabytes of repeated links: stay inside the hook's time
@@ -990,7 +988,6 @@ def _hosted_links(text: str) -> set[str]:
             links.add(lead.group()[::-1] + m.group())
             if len(links) >= _MAX_HOSTED_FOUND:
                 break
-    _HOSTED_LAST[:] = text, frozenset(links)
     return links
 
 
@@ -3771,7 +3768,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
               + ". Indicator checks still ran.")
     hosted = _hosted_links(command)
     hosted_hits = _check_hosted(_reaching_values(_strip_data_heredocs(command), hosted)) if hosted else []
-    hits = _check_all(_extract_indicators(command, shell=True))
+    hits = _check_all(_extract_indicators(command, shell=True, hosted=hosted))
     if not hits and not hosted_hits:
         return
 
