@@ -714,23 +714,43 @@ def _url_keys(url: str) -> list[str]:
 
 # Hosts where anybody can have a name: alice.github.io is Alice's, not GitHub's, and x.co.uk is
 # nobody's in particular. A listed one blocks only itself; the walk up from a name stops below it,
-# so one listed shared host never blocks every site under it (task 1313).
-_SHARED_HOSTS = frozenset({
-    "github.io", "gitlab.io", "bitbucket.io", "pages.dev", "workers.dev", "trycloudflare.com",
-    "ngrok.io", "ngrok.app", "ngrok-free.app", "ngrok-free.dev", "loca.lt", "serveo.net",
-    "netlify.app", "netlify.com", "vercel.app", "now.sh", "herokuapp.com", "herokudns.com",
-    "onrender.com", "fly.dev", "deno.dev", "glitch.me", "replit.app", "repl.co", "surge.sh",
-    "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "azurewebsites.net",
-    "cloudfront.net", "s3.amazonaws.com", "amazonaws.com", "core.windows.net",
-    "azurestaticapps.net", "azureedge.net", "r2.dev", "github.dev", "webflow.io", "wixsite.com", "duckdns.org", "no-ip.org", "ddns.net",
-    # second-level public suffixes, as co.uk
-    "co.uk", "org.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "ac.uk", "gov.uk", "sch.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "net.nz", "org.nz",
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "co.kr", "or.kr", "co.in", "net.in", "org.in", "co.za", "org.za",
-    "co.il", "co.id", "co.th", "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.hk",
-    "com.tw", "com.sg", "com.my", "com.mx", "com.ar", "com.co", "com.tr", "com.ua", "com.pl",
-    "com.ru", "com.vn", "com.ph", "com.pk", "com.ng", "com.eg", "com.sa", "co.ke",
-})
+# so one listed shared host never blocks every site under it (task 1313). The Public Suffix List
+# (public-suffixes.txt, from scripts/update_tlds.py) and what it lacks, with the same rules: *.x
+# is every name directly under x, !y an exception to that.
+_OTHER_SUFFIXES = """
+*.devtunnels.ms amazonaws.com core.windows.net github.dev glitch.me herokudns.com netlify.com sch.uk
+loca.lt serveo.net serveousercontent.com lhr.life a.pinggy.link a.free.pinggy.link loclx.io gitpod.io
+weebly.com squarespace.com 000webhostapp.com
+infinityfreeapp.com epizy.com rf.gd wuaze.com unaux.com ezyro.com 42web.io free.nf great-site.net
+lovestoblog.com kesug.com iceiy.com liveblog365.com
+"""
+
+
+def _suffixes() -> frozenset:
+    """The rules above and in public-suffixes.txt, read once, on the first name looked up."""
+    global _SUFFIXES
+    if _SUFFIXES is None:
+        rules = _OTHER_SUFFIXES.split()
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            rules += [line for line in text.splitlines() if line[:1] != "#"]
+        except (OSError, UnicodeError):               # the hand list still stops at the big ones
+            pass
+        _SUFFIXES = frozenset(rules)
+    return _SUFFIXES
+
+
+_SUFFIXES: Optional[frozenset] = None
+
+
+def _shared(domain: str) -> bool:
+    """Whether domain is a public suffix or shared host: co.uk, github.io, euw.devtunnels.ms, and
+    elb.amazonaws.com, which has its customers' hosts directly under it (*.elb.amazonaws.com)."""
+    rules = _suffixes()
+    return (domain in rules or "*." + domain in rules
+            or ("*." + domain.partition(".")[2] in rules and "!" + domain not in rules))
 
 
 def _domain_keys(name: str) -> list[str]:
@@ -742,7 +762,7 @@ def _domain_keys(name: str) -> list[str]:
     keys = [_value_hash("domain", ".".join(labels))]
     for i in range(1, len(labels) - 1):
         parent = ".".join(labels[i:])
-        if parent in _SHARED_HOSTS:
+        if _shared(parent):
             break
         if parent not in _SAFE_DOMAINS:
             keys.append(_value_hash("domain", parent))

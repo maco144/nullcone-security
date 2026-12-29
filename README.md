@@ -45,12 +45,13 @@ plugin/                          what gets installed
   hooks/hooks.json               when the guard runs
   scripts/nullcone-hook.py       what the hooks run: the guard, from cached bytecode
   scripts/nullcone-guard.py      the guard
+  scripts/public-suffixes.txt    shared hosts and endings such as github.io and co.uk, from the Public Suffix List
   scripts/artifact_scanner.py    file scanner, copied from maco144/nullcone and pinned by hash
   scripts/mcp-server.py          the tools
   skills/  agents/
 tests/                           python3 -m pytest tests (run on 3.9, the oldest the guide names, and 3.12)
                                  speed targets alone: python3 -m pytest tests --speed
-scripts/update_tlds.py           refreshes the domain-ending list before a release
+scripts/update_tlds.py           refreshes the domain endings and the Public Suffix List before a release
 scripts/live_check.py            fails if the live list stops blocking the guide's examples
 CHANGELOG.md                     one line per version
 ```

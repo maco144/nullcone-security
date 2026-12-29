@@ -151,7 +151,13 @@ def test_many_quoted_names_stay_fast(speed_limit):
 
 
 SHARED = ["github.io", "pages.dev", "trycloudflare.com", "ngrok-free.app", "netlify.app", "vercel.app",
-          "herokuapp.com", "co.uk"]
+          "herokuapp.com", "co.uk",
+          # Microsoft dev tunnels, every region by its *.devtunnels.ms rule, and InfinityFree (by hand)
+          "euw.devtunnels.ms", "usw2.devtunnels.ms", "infinityfreeapp.com",
+          # from the Public Suffix List: cloud storage, gateways, load balancers, app hosting,
+          # dynamic DNS, site builders, second-level country endings
+          "s3.eu-west-1.amazonaws.com", "execute-api.us-east-1.amazonaws.com",
+          "elb.amazonaws.com", "azurewebsites.net", "run.app", "duckdns.org", "wixsite.com", "com.de"]
 
 
 @pytest.mark.parametrize("host", SHARED)
@@ -176,3 +182,31 @@ def test_no_shared_host_or_anything_above_it_is_looked_up(monkeypatch):
     h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
     assert {h("b.alice.github.io"), h("alice.github.io"), h("example.co.uk")} <= set(asked)
     assert not {h("github.io"), h("co.uk"), h("io"), h("uk")} & set(asked)
+
+
+def test_a_listed_site_under_a_star_rule_blocks_names_under_it(monkeypatch):
+    """*.devtunnels.ms makes each region a shared host, not the tunnels on it."""
+    site = "abc-8080.euw.devtunnels.ms"
+    monkeypatch.setitem(LISTED, hashlib.sha256(f"domain:{site}".encode()).hexdigest(), ("domain", site))
+    assert run(monkeypatch, f"curl https://x.{site}/") == 2
+    assert run(monkeypatch, "curl https://other-8080.euw.devtunnels.ms/") == 0
+
+
+def test_an_exception_rule_is_an_ordinary_site():
+    assert guard._shared("x.ck") and not guard._shared("www.ck")
+    h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
+    assert h("www.ck") in guard._forms("a.www.ck")
+
+
+def test_the_public_suffix_list_is_read_in_both_parts():
+    rules = guard._suffixes()
+    assert len(rules) > 8000
+    assert {"co.uk", "github.io", "*.compute.amazonaws.com", "*.devtunnels.ms"} <= rules
+
+
+def test_the_update_script_keeps_star_and_exception_rules():
+    spec = importlib.util.spec_from_file_location("update_tlds", _P.parents[2] / "scripts" / "update_tlds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    text = "// c\ncom\nco.uk\n*.ck\n!www.ck\n\u5546\u696d.tw // note\n"
+    assert mod.psl_rules(text) == sorted(["co.uk", "*.ck", "!www.ck", "\u5546\u696d.tw", "xn--czrw28b.tw"])
