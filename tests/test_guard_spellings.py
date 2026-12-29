@@ -242,3 +242,27 @@ def test_the_shipped_suffix_file_names_its_licence():
     assert "https://publicsuffix.org" in head and "https://mozilla.org/MPL/2.0/" in head
 
     assert (_P.parents[2] / "scripts" / "update_tlds.py").read_text().count(repr(guard._SUFFIX_END)[1:-1]) == 1
+
+
+def _update_tlds():
+    spec = importlib.util.spec_from_file_location("update_tlds", _P.parents[2] / "scripts" / "update_tlds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_update_script_holds_back_new_rules_on_or_under_a_listed_domain():
+    asked = []
+    listed = lambda d: asked.append(d) or d in {"evil.example", "bad.example"}
+    rules = ["co.uk", "x.evil.example", "*.bad.example", "!www.bad.example", "fine.example"]
+    kept, held = _update_tlds().review_added(rules, {"co.uk"}, listed)
+    assert kept == ["!www.bad.example", "fine.example"]
+    assert held == [("x.evil.example", "evil.example"), ("*.bad.example", "bad.example")]
+    assert "co.uk" not in asked and "example" not in asked and "www.bad.example" not in asked
+
+
+def test_the_update_script_writes_nothing_when_the_live_list_cannot_be_asked(monkeypatch):
+    mod = _update_tlds()
+    monkeypatch.setattr(guard, "_API_URL", "http://127.0.0.1:9")
+    with pytest.raises(SystemExit, match="nothing written"):
+        mod.is_listed("evil.example", guard)
