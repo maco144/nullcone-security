@@ -52,9 +52,18 @@ tests/                           python3 -m pytest tests (run on 3.9, the oldest
                                  speed targets alone: python3 -m pytest tests --speed
 scripts/update_tlds.py           refreshes the domain-ending list before a release
 scripts/live_check.py            fails if the live list stops blocking the guide's examples
+CHANGELOG.md                     one line per version
 ```
 
 Everything the plugin runs is Python's standard library, in readable source.
+
+## Releases
+
+A release is a tagged version. Claude Code updates an installed plugin only when its version changes, so every change to `plugin/` bumps it:
+
+1. In the same pull request, raise the version in `plugin/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `VERSION` in `plugin/scripts/mcp-server.py`, and add a line at the top of `CHANGELOG.md`.
+2. Run `python3 -m pytest tests`. `tests/test_release.py` fails if `plugin/` changed since main without a higher version or without the changelog line; `test_versions_agree` fails if the three versions differ.
+3. After the maintainer approves the release and it is merged, tag the merge commit on main: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`, with the version from `CHANGELOG.md`.
 
 ## API
 
