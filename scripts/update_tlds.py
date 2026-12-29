@@ -36,7 +36,7 @@ def fetch(url: str) -> str:
 
 
 def tlds_update():
-    """Fetch and check the IANA list; return the function that writes it."""
+    """Fetch and check the IANA list; return (path, new text, message) for write_all."""
     head, *lines = fetch(URL).splitlines()
     tlds = sorted(line.strip().lower() for line in lines if line.strip())
     if len(tlds) < 1400 or not all(re.fullmatch(r"[a-z0-9-]{2,63}", t) for t in tlds):
@@ -123,7 +123,7 @@ def old_rules() -> set:
 
 
 def suffixes_update():
-    """Fetch and check the Public Suffix List; return the function that writes it."""
+    """Fetch and check the Public Suffix List; return ((path, new text, message), held)."""
     text = fetch(PSL_URL)
     if "===BEGIN ICANN DOMAINS===" not in text or "===BEGIN PRIVATE DOMAINS===" not in text:
         raise SystemExit("unexpected Public Suffix List: a part is missing")
@@ -135,7 +135,7 @@ def suffixes_update():
     added = [r for r in rules if r not in old]
     if any(r[0] != "!" for r in added):
         check_live_list(guard)
-    kept, held = review_added(added, old, lambda d: is_listed(d, guard))
+    kept, held = review_added(rules, old, lambda d: is_listed(d, guard))
     removed = sorted(old - set(rules), key=lambda r: (r[0] != "!", r))
     print(f"{len(added)} public suffix rules added and {len(removed)} removed since the last public-suffixes.txt:")
     for rule in kept:
@@ -157,13 +157,19 @@ def suffixes_update():
 def write_all(updates: list):
     """Write each (path, text) to a temporary file beside it, then put them all in place: a failure
     while writing leaves every file as it was."""
-    temps = []
+    temps, done = [], []
     try:
         for path, text, _ in updates:
             temps.append((path.with_name(path.name + ".tmp"), path))
             temps[-1][0].write_text(text, encoding="utf-8")
         for temp, path in temps:
+            old = path.read_bytes()
             os.replace(temp, path)
+            done.append((path, old))
+    except BaseException:
+        for path, old in done:                     # put back the files already replaced
+            path.write_bytes(old)
+        raise
     finally:
         for temp, _ in temps:
             temp.unlink(missing_ok=True)

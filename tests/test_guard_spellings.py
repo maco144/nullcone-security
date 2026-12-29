@@ -284,9 +284,10 @@ def test_the_update_script_changes_no_file_when_a_write_fails(tmp_path, monkeypa
     a.write_text("old a"), b.write_text("old b")
     real = mod.os.replace
     monkeypatch.setattr(mod.os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("disk")) if d == b else real(s, d))
-    with pytest.raises(OSError):
-        mod.write_all([(b, "new b", ""), (a, "new a", "")])
-    assert (a.read_text(), b.read_text()) == ("old a", "old b") and sorted(tmp_path.iterdir()) == [a, b]
+    for order in ([(b, "new b", ""), (a, "new a", "")], [(a, "new a", ""), (b, "new b", "")]):
+        with pytest.raises(OSError):
+            mod.write_all(order)
+        assert (a.read_text(), b.read_text()) == ("old a", "old b") and sorted(tmp_path.iterdir()) == [a, b]
     monkeypatch.undo()
     mod.write_all([(a, "new a", ""), (b, "new b", "")])
     assert (a.read_text(), b.read_text()) == ("new a", "new b") and sorted(tmp_path.iterdir()) == [a, b]
