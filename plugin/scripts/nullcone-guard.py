@@ -4038,6 +4038,11 @@ def _env_on(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_set(name: str) -> bool:
+    """Set at all: how Claude Code reads CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ("0" too)."""
+    return bool(os.getenv(name))
+
+
 _MANAGED_DIR = {"darwin": "/Library/Application Support/ClaudeCode",
                 "win32": r"C:\Program Files\ClaudeCode"}.get(sys.platform, "/etc/claude-code")
 
@@ -4050,7 +4055,7 @@ def _managed_settings() -> list | None:
     try:
         drop = sorted((n for n in os.listdir(os.path.join(base, "managed-settings.d"))
                        if n.endswith(".json") and not n.startswith(".")), reverse=True)
-    except (FileNotFoundError, NotADirectoryError):   # no folder: no drop-ins
+    except FileNotFoundError:                         # no folder: no drop-ins
         drop = []
     except OSError:                                   # there but unlisted: it may turn updates on
         return None
@@ -4139,10 +4144,8 @@ def _update_note(cwd: str = "") -> None:
     if auto is None:
         auto = known.get("autoUpdate", False)         # off by default for a marketplace not Anthropic's
     # these turn plugin auto-update off whatever the toggle says, so the toggle is no step to give
-    # (Claude Code takes any non-empty CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC as set, "0" too)
-    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not (
-        any(_env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES"))
-        or os.getenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
+    off = any(_env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES"))
+    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not (off or _env_set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     if auto is not False and not (auto is True and not toggle):
         return
     mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
