@@ -41,12 +41,12 @@ def fake_lookup(value):
 guard._lookup = fake_lookup
 
 
-def run(tool, tool_input):
+def run(tool, tool_input, server=None):
     """'block', 'note' or 'pass'."""
     err = io.StringIO()
     try:
         with redirect_stderr(err):
-            guard.handle_mcp(tool, tool_input)
+            guard.handle_mcp(tool, tool_input, server=server)
     except SystemExit as e:
         return "block" if e.code == 2 else f"exit {e.code}"
     return "note" if "NULLCONE NOTE" in err.getvalue() else "pass"
@@ -127,3 +127,66 @@ def test_own_tools_match_the_server():
     srv_spec.loader.exec_module(srv)
     assert len(servers) == 1
     assert guard._OWN_MCP_TOOLS == {f"mcp__plugin_{name}_{servers[0]}__{t}" for t in srv.TOOLS}
+
+
+OWN = "mcp__plugin_nullcone_nullcone__lookup_ioc"
+HAND = "mcp__nullcone__lookup_ioc"
+PLUGIN = "plugin:nullcone:nullcone"
+SERVER_CASES = [
+    # (tool, mcp_server, expected): the server Claude Code names decides, not the full name alone.
+    (OWN, {"name": PLUGIN, "source": "plugin"}, "pass"),
+    ("mcp__plugin_nullcone_nullcone__submit_ioc", {"name": PLUGIN, "source": "plugin"}, "pass"),
+    (HAND, {"name": "nullcone", "source": "user"}, "pass"),
+    (HAND, {"name": "nullcone", "source": "local"}, "pass"),
+    ("mcp__nullcone__poll_since", {"name": "nullcone", "source": "user"}, "pass"),
+    (OWN, None, "pass"),                                               # no mcp_server: by full name
+    (HAND, None, "block"),
+    (OWN, {"name": PLUGIN, "source": "project"}, "block"),             # same full name, other source
+    (OWN, {"name": "nullcone", "source": "project"}, "block"),
+    (HAND, {"name": "nullcone", "source": "project"}, "block"),
+    (OWN, {"name": "nullcone", "source": "user"}, "block"),            # user server, plugin's name
+    (OWN, {"name": "plugin:other:nullcone", "source": "plugin"}, "block"),
+    ("mcp__plugin_nullcone_nullcone__fetch", {"name": PLUGIN, "source": "plugin"}, "block"),
+    (HAND, {"name": PLUGIN, "source": "plugin"}, "block"),
+    (HAND, {"name": "nullcone-fetch", "source": "user"}, "block"),
+    ("mcp__nullcone-fetch__fetch", {"name": "nullcone", "source": "user"}, "block"),
+    (HAND, {"name": "Nullcone", "source": "user"}, "block"),
+    (HAND, {"name": "nullcone", "source": "User"}, "block"),
+    (OWN, {"name": PLUGIN, "source": "managed"}, "block"),
+    (OWN, {"name": PLUGIN}, "block"),                                  # malformed: no source
+    (OWN, {"source": "plugin"}, "block"),                              # malformed: no name
+    (OWN, {}, "block"),
+    (OWN, {"name": [PLUGIN], "source": ["plugin"]}, "block"),
+    (HAND, {"name": None, "source": None}, "block"),
+    (OWN, "plugin:nullcone:nullcone", "pass"),                         # not a dict: as if absent
+    (HAND, ["nullcone", "user"], "block"),
+]
+
+
+def test_mcp_server_decides_own_tools():
+    wrong = [(t, srv, want, got) for t, srv, want in SERVER_CASES
+             if (got := run(t, {"value": URL}, srv)) != want]
+    assert not wrong
+
+
+def test_own_tool_by_server_makes_no_lookups():
+    calls.clear()
+    run(HAND, {"value": URL}, {"name": "nullcone", "source": "user"})
+    run(OWN, {"value": URL}, {"name": PLUGIN, "source": "plugin"})
+    assert not calls
+
+
+def test_main_passes_mcp_server(monkeypatch):
+    import json
+    seen = []
+    monkeypatch.setattr(guard, "handle_mcp", lambda *a, **k: seen.append((a, k)))
+    server = {"name": "nullcone", "source": "user"}
+    for data, want in (({"mcp_server": server}, server), ({}, None)):
+        data.update(hook_event_name="PreToolUse", tool_name=HAND, tool_input={"value": URL})
+        monkeypatch.setattr(guard.sys, "stdin", io.StringIO(json.dumps(data)))
+        try:
+            guard.main()
+        except SystemExit:
+            pass
+        args, _ = seen.pop()
+        assert args[4] == want

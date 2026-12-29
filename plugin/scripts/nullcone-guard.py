@@ -3878,13 +3878,29 @@ def handle_write_edit(tool_input: dict) -> None:
 # (a url/endpoint/host-shaped key, a value that is nothing but a URL) or in a command/code
 # field (classified like a Bash command). Free text (queries, notes, document bodies) only
 # MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
-# They are known by their exact full names (plugin "nullcone", server "nullcone" in .mcp.json,
-# tools in mcp-server.py); any other name, however close, is checked like any MCP tool.
+# Claude Code says which server provides a tool (mcp_server {name, source}); its source is
+# what to trust, since a full name alone can be taken by a server from another source. Own:
+#   source "plugin": server "plugin:nullcone:nullcone" and an exact full name below
+#     (plugin "nullcone", server "nullcone" in .mcp.json, tools in mcp-server.py);
+#   source "user"/"local": server "nullcone" (the name the guides tell you to add it under);
+#   no mcp_server at all (older Claude Code): an exact full name below.
+# Anything else (a project's .mcp.json, other sources, a malformed mcp_server) is checked.
 
 _OWN_MCP_TOOLS = frozenset(
     "mcp__plugin_nullcone_nullcone__" + t
     for t in ("lookup_ioc", "recent_threats", "search_by_type", "get_stats", "poll_since", "submit_ioc")
 )
+
+
+def _own_mcp_tool(tool_name: str, server=None) -> bool:
+    if not isinstance(server, dict):
+        return tool_name in _OWN_MCP_TOOLS
+    source, name = server.get("source"), server.get("name")
+    if source == "plugin":
+        return name == "plugin:nullcone:nullcone" and tool_name in _OWN_MCP_TOOLS
+    if source in ("user", "local"):
+        return name == "nullcone" and tool_name.startswith("mcp__nullcone__")
+    return False
 
 _MCP_DEST_KEY = _LazyRe(
     r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
@@ -3949,8 +3965,9 @@ def _mcp_split(tool_input: dict):
     return reaching, text_ind, code_fields, hosted
 
 
-def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "") -> None:
-    if not isinstance(tool_input, dict) or tool_name in _OWN_MCP_TOOLS:
+def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "",
+               server=None) -> None:
+    if not isinstance(tool_input, dict) or _own_mcp_tool(tool_name, server):
         return
     _SHLEX_SPENT[0] = 0
     # 0.1.11: a command/code field that would load or run a poisoned artifact. Shell fields are
@@ -4409,7 +4426,7 @@ def main():
             elif tool_name in ("Write", "Edit"):
                 handle_write_edit(tool_input)
             elif tool_name.startswith("mcp__"):
-                handle_mcp(tool_name, tool_input, cwd, session_id)
+                handle_mcp(tool_name, tool_input, cwd, session_id, data.get("mcp_server"))
         elif event == "PreSkillShellCommand":
             # A skill's / slash command's load-time shell lines (!`cmd`, ```! blocks) run
             # BEFORE the model sees the skill and never pass through PreToolUse. Until 0.1.3
