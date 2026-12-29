@@ -123,13 +123,14 @@ _BLOCK_TIERS = _tiers_setting("NULLCONE_BLOCK_TIERS", "community,validated,enter
 #
 # The userinfo class leaves out / ? # \ and every character a shell splits or expands on. With
 # them, "http://evil.example;:a@b.example" would read as credentials and hide evil.example.
-# Anchored on "://" so megabytes of text stay linear: matching the scheme first was quadratic.
-_USERINFO_RE = _LazyRe(r"(?<=://)[^/\s?#\\'\"<>&;|`()$,{}]*@")
+# Anchored on ":/" (http:/host is a link too) so megabytes of text stay linear: matching the scheme
+# first was quadratic.
+_USERINFO_RE = _LazyRe(r"(?<=:/)(/*)[^/\s?#\\'\"<>&;|`()$,{}]*@")
 
 
 def _strip_userinfo(text: str) -> str:
     """https://user:token@host/x → https://host/x, for every URL in the text."""
-    return _USERINFO_RE.sub("", text)
+    return _USERINFO_RE.sub(r"\1", text)
 
 
 def _value_hash(kind: str, value: str) -> str:
@@ -354,6 +355,7 @@ _URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
 _URL_OPS = str.maketrans(dict.fromkeys("|;&`()$", "\0"))
 _URL_TRIM = "/.,;:)]}\"'"
 _NO_PATH_RE = _LazyRe(r"[^:]+://[^/?#]+")
+_SCHEME_END_RE = _LazyRe(r"(?:https?|wss?):/\Z", re.I)      # what a shell contacts in http://host;:a@b
 
 
 def _url_spellings(url: str, shell: bool) -> set[str]:
@@ -521,7 +523,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
             ind["url"] |= _url_spellings(url, shell)
             if _RE_DOMAIN.fullmatch(host):
                 ind["domain"].add(host)
-            elif _ipv4(host) and not _ipv4(host).startswith(_SAFE_IP_PREFIXES):
+            elif (ip := _ipv4(host)) and not ip.startswith(_SAFE_IP_PREFIXES):
                 ind["ip"].add(host)                     # http://45.7/ is 45.0.0.7, never a version
             op = _URL_OP_RE.search(url) if shell else None
             # Right after a quote the operator is part of the URL, not the shell's.
@@ -539,7 +541,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
     names = _strip_userinfo(names)
     for m in _domains(names):
         d = m.group().lower()
-        if names[max(m.start() - 3, 0):m.start()] == "://":      # what a shell contacts in http://host;:a@b
+        if names[max(m.start() - 3, 0):m.start()] == "://" or _SCHEME_END_RE.search(names, max(m.start() - 8, 0), m.start()):
             if d not in _SAFE_DOMAINS:
                 ind["domain"].add(d)
             continue
@@ -638,7 +640,9 @@ def _ipv4(text: str) -> Optional[str]:
 
 
 def _alt_ips(text: str) -> set[str]:
-    """Addresses written other than as a.b.c.d, as written. 1.2.3 (a version) and 0.x.x.x are not."""
+    """Addresses written other than as a.b.c.d, as written. 0.x.x.x is not, and neither is 1.2.3
+    inside a word (pkg==1.2.3, pkg@1.2.3: a version). Alone as a word it is: curl 45.7 reaches
+    45.0.0.7, so sleep 1.5 is looked up too."""
     found = set()
     for m in _IP_ALT_RE.finditer(text):
         s = m.group()
@@ -661,17 +665,15 @@ def _dot_free(path: str) -> str:
     """path with its . and .. segments resolved, as RFC 3986 (5.2.4) has a client send it."""
     if "." not in path:
         return path
-    out = []
-    segs = path.split("/")
-    for i, seg in enumerate(segs[1:] if path.startswith("/") else segs):
+    lead, segs, out = path[:1] == "/", path.split("/"), []
+    for seg in segs[1:] if lead else segs:
         if seg == "..":
-            if out:
-                out.pop()
+            out = out[:-1]
         elif seg != ".":
             out.append(seg)
-        if seg in (".", "..") and i == len(segs) - (2 if path.startswith("/") else 1):
-            out.append("")                            # /a/. is /a/
-    return ("/" if path.startswith("/") else "") + "/".join(out)
+    if segs[-1] in (".", ".."):
+        out.append("")                                # /a/. is /a/
+    return "/" * lead + "/".join(out)
 
 
 def _url_keys(url: str) -> list[str]:
@@ -684,13 +686,17 @@ def _url_keys(url: str) -> list[str]:
     if m:
         scheme, host, path, query = m.groups()
         host = unquote(host).lower()
-        name, colon, port = host.rpartition(":") if ":" in host and host.rpartition(":")[2].isdigit() else (host, "", "")
+        name, colon, port = host.rpartition(":") if ":" in host and (host.rpartition(":")[2].isdigit() or host.endswith(":")) else (host, "", "")
         name = _ipv4(name) or name
         scheme = scheme.lower()
-        if _DEFAULT_PORTS.get(scheme) == port.lstrip("0"):
-            colon = port = ""
-        path = _dot_free(_SLASHES_RE.sub("/", unquote(path)))
-        forms.append(f"{scheme}://{name}{colon}{port}{path}{unquote(query)}")
+        default = _DEFAULT_PORTS.get(scheme)
+        path = _SLASHES_RE.sub("/", _dot_free(unquote(path))) + unquote(query)
+        if not port or port.lstrip("0") == default:   # http://host:/x and :80 are http://host/x
+            forms.append(f"{scheme}://{name}{path}")
+            if default:                               # which the corpus may list with its port
+                forms.append(f"{scheme}://{name}:{default}{path}")
+        else:
+            forms.append(f"{scheme}://{name}:{port}{path}")
         if "%" in m.group(2):                         # the host itself, which the text never spells
             keys += _domain_keys(name)
     for f in dict.fromkeys(forms):
@@ -855,7 +861,7 @@ def _reaching_values(command: str, values, _depth: int = 0) -> set:
         # Splitting on & cuts http://bad/d?a=1&b=2 in two, and neither half is the value. So those
         # values get a second pass with the operators inside URLs blanked out (0.1.16). It only
         # ADDS to the plain pass: unquoted, the shell does split there, and what follows can reach.
-        split = {v.translate(_URL_OPS): v for v in values if "://" in v and _SEGMENT_RE.search(v)}
+        split = {v.translate(_URL_OPS): v for v in values if _kind(v) == "url" and _SEGMENT_RE.search(v)}
         if split:
             masked = _RE_URL.sub(lambda m: m.group().translate(_URL_OPS), command)
             return _reaching_values(command, values, 1) | {

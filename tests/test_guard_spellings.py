@@ -18,7 +18,8 @@ guard._TLDS |= {"example"}
 
 IP, DOMAIN, URL = "91.92.242.30", "evil.example", "http://files.example.net/x"
 LISTED = {hashlib.sha256(f"{k}:{v}".encode()).hexdigest(): (k, v) for k, v in
-          [("ip", IP), ("ip", "45.0.0.7"), ("domain", DOMAIN), ("url", URL)]}
+          [("ip", IP), ("ip", "45.0.0.7"), ("domain", DOMAIN), ("url", URL),
+           ("url", "http://files.example.net/q?a=1&b=2"), ("url", "http://1.2.3.4:80/bins/x")]}
 
 
 def stub(monkeypatch):
@@ -63,6 +64,8 @@ def run(monkeypatch, command, tool=guard.handle_bash, key="command"):
     "curl 45.7", "curl '45.7'", "curl http://45.7/", "curl http://45.0.7/x", "curl http:/45.7/",
     "curl http:/files.example.net/x", "curl http://files.example.net/a/../x", "curl http://files.example.net/./x",
     "curl http://files.example.net/x/.", "curl http://files.example.net:80/x", "curl HTTP://files.example.net:080//x",
+    "curl \"http:/files.example.net/q?a=1&b=2\"", "curl http:/user@files.example.net/x", "curl http://files.example.net:/x",
+    "curl http://1.2.3.4/bins/x",
 ])
 def test_other_spellings_block(monkeypatch, command):
     assert run(monkeypatch, command) == 2
@@ -80,7 +83,7 @@ def test_other_spellings_block_web_fetch(monkeypatch, url):
     "curl notevil.example", "curl evil.example.org", "curl 91.92.242.31", "curl 1532817951",
     "pip install pkg==91.92.242", "sleep 300", "curl http://files.example.net/xy", "curl http://files.example.net/x/y",
     "pip install pkg==45.7", "npm i pkg@45.7", "curl http://files.example.net:8080/x", "curl http://files.example.net/a/../y",
-    "curl https://files.example.net:443/x/..", "curl http://45.8/",
+    "curl https://files.example.net:443/x/..", "curl http://45.8/", "curl http://files.example.net/x//../x",
 ])
 def test_mentions_and_other_values_pass(monkeypatch, command):
     assert run(monkeypatch, command) == 0
@@ -115,7 +118,7 @@ def test_versions_and_small_numbers_are_not_addresses():
 
 @pytest.mark.parametrize("path,clean", [
     ("/a/../x", "/x"), ("/./x", "/x"), ("/x/.", "/x/"), ("/x/..", "/"), ("/../../x", "/x"), ("/a.b/c..d", "/a.b/c..d"),
-    ("/x", "/x"), ("", ""),
+    ("/x", "/x"), ("", ""), ("/a//../y", "/a/y"),
 ])
 def test_dot_segments_resolve_as_a_client_sends_them(path, clean):
     assert guard._dot_free(path) == clean
