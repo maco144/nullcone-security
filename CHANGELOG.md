@@ -2,6 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
+- 0.1.31 (2026-12-29): A listed shared host or domain ending blocks only itself, not every site under it; the guard reads these from the Public Suffix List and a short list of its own; more spellings of a listed address are read as the address; long commands are checked faster.
 - 0.1.30 (2026-12-28): A listed address, name or link written another way blocks too.
 - 0.1.29 (2026-12-28): An injection phrase in a written file gives a note, not a block (#13); the hook says plainly when Python is older than 3.9; the guard compiles its regexes on first use and reads each domain ending once (#10, #11, #12).
 - 0.1.28 (2026-12-27): The guard stays on with a bad setting or a load-time error (#5).

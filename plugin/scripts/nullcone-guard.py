@@ -290,8 +290,10 @@ def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str
 # Indicator extraction
 # ---------------------------------------------------------------------------
 
+# Both start on a character class, so the engine skips other text fast: a \b first cost 0.15 s each on
+# 4 MB of punctuation (task 1313).
 _RE_IPV4 = _LazyRe(
-    r'\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
+    r'(?=[0-9])\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
 )
 # At most 40 labels: unbounded, 100 KB of "a.a.a." outlasted the hook timeout, so the command ran (0.1.17).
 _RE_DOMAIN = _LazyRe(
@@ -348,7 +350,7 @@ def _domains(text: str):
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
 # HTTP:// is the same request, and so is http:/host (curl and browsers add the slash).
 _RE_URL = _LazyRe(r'(?:https?|wss?):/+[^\s\'"<>]+', re.I)
-_RE_SHA256 = _LazyRe(r'\b[a-fA-F0-9]{64}\b')
+_RE_SHA256 = _LazyRe(r'[a-fA-F0-9](?<![\w][a-fA-F0-9])[a-fA-F0-9]{63}\b')   # \b[a-fA-F0-9]{64}\b
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
 _URL_OP_RE = _LazyRe(r"(?<!\\)[|;&`()]")
@@ -505,7 +507,8 @@ def _no_indicators() -> dict[str, set[str]]:
     return {"ip": set(), "domain": set(), "url": set(), "hash": set(), "word": set()}
 
 
-def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> dict[str, set[str]]:
+def _extract_indicators(text: str, shell: bool = False, words: bool = True,
+                        hosted: Optional[set[str]] = None) -> dict[str, set[str]]:
     """Extract IOC-like values from text. shell: the text is a command line, so | ; & can end a URL,
     and a quote or backslash inside a word can hide a name. Values are kept as written."""
     ind = _no_indicators()
@@ -521,6 +524,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
             host = ""
         if host and host not in _SAFE_DOMAINS and not any(host.startswith(p) for p in _SAFE_IP_PREFIXES):
             ind["url"] |= _url_spellings(url, shell)
+            host = host.rstrip(".")                     # host. is host; github.com. is not trusted
             if _RE_DOMAIN.fullmatch(host):
                 ind["domain"].add(host)
             elif (ip := _ipv4(host)) and not ip.startswith(_SAFE_IP_PREFIXES):
@@ -536,7 +540,7 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
 
     # private-repo.git in a GitHub link is not a domain, and must not be sent as one.
     names = text
-    for link in sorted(_hosted_links(text), key=len, reverse=True):
+    for link in sorted(_hosted_links(text) if hosted is None else hosted, key=len, reverse=True):
         names = names.replace(link, " ")
     names = _strip_userinfo(names)
     for m in _domains(names):
@@ -687,9 +691,11 @@ def _url_keys(url: str) -> list[str]:
         scheme, host, path, query = m.groups()
         host = unquote(host).lower()
         name, colon, port = host.rpartition(":") if ":" in host and (host.rpartition(":")[2].isdigit() or host.endswith(":")) else (host, "", "")
+        name = name.rstrip(".")                       # files.example.net. is files.example.net
         name = _ipv4(name) or name
         scheme = scheme.lower()
         default = _DEFAULT_PORTS.get(scheme)
+        query = "" if query == "?" else query           # /x? asks for /x
         path = _SLASHES_RE.sub("/", _dot_free(unquote(path))) + unquote(query)
         if not port or port.lstrip("0") == default:   # http://host:/x and :80 are http://host/x
             forms.append(f"{scheme}://{name}{path}")
@@ -706,13 +712,69 @@ def _url_keys(url: str) -> list[str]:
     return keys
 
 
+# Hosts where anybody can have a name: alice.github.io is Alice's, not GitHub's, and x.co.uk is
+# nobody's in particular. A listed one blocks only itself; the walk up from a name stops below it,
+# so one listed shared host never blocks every site under it (task 1313). The Public Suffix List
+# (public-suffixes.txt, from scripts/update_tlds.py) and what it lacks, with the same rules: *.x
+# is every name directly under x, !y an exception to that.
+_OTHER_SUFFIXES = """
+*.devtunnels.ms amazonaws.com core.windows.net github.dev glitch.me herokudns.com netlify.com
+loca.lt serveo.net serveousercontent.com lhr.life a.pinggy.link a.free.pinggy.link loclx.io gitpod.io
+weebly.com squarespace.com 000webhostapp.com
+infinityfreeapp.com epizy.com rf.gd wuaze.com unaux.com ezyro.com 42web.io free.nf great-site.net
+lovestoblog.com kesug.com iceiy.com liveblog365.com
+"""
+
+
+def _suffixes() -> frozenset:
+    """The rules above and in public-suffixes.txt, read once, on the first name looked up."""
+    global _SUFFIXES
+    if _SUFFIXES is None:
+        rules = _OTHER_SUFFIXES.split()
+        try:
+            with open(_SUFFIX_FILE, encoding="utf-8") as f:
+                text = f.read()
+            rules += [line for line in text.splitlines() if line[:1] != "#"]
+        except (OSError, UnicodeError):               # without the list any parent may be shared:
+            rules = ["*"]                             # only the name itself is looked up
+            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read, so domains above "
+                  "a name were not checked. Reinstalling the plugin restores it.")
+        _SUFFIXES = frozenset(rules)
+    return _SUFFIXES
+
+
+_SUFFIXES: Optional[frozenset] = None
+_SUFFIX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
+
+
+def _shared(domain: str) -> bool:
+    """Whether domain is a public suffix or shared host: co.uk, github.io, euw.devtunnels.ms, and
+    elb.amazonaws.com, which has its customers' hosts directly under it (*.elb.amazonaws.com)."""
+    rules = _suffixes()
+    return ("*" in rules or domain in rules or "*." + domain in rules
+            or ("*." + domain.partition(".")[2] in rules and "!" + domain not in rules))
+
+
 def _domain_keys(name: str) -> list[str]:
-    """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD."""
+    """An address, or a name and the domains above it (x.evil.example is evil.example's), never a TLD
+    and never a shared host or anything above one."""
     if _RE_IPV4.fullmatch(name) or _ipv4(name):
-        return [_value_hash("ip", _ipv4(name) or name)]
-    labels = name.lower().split(".")
-    names = [".".join(labels[i:]) for i in range(max(len(labels) - 1, 1))]
-    return [_value_hash("domain", n) for i, n in enumerate(names) if not i or n not in _SAFE_DOMAINS]
+        keys = [_value_hash("ip", _ipv4(name) or name)]
+        parts = name.split(".")
+        if all(p.isdigit() for p in parts) and any(p[:1] == "0" and p != "0" for p in parts):
+            plain = _ipv4(".".join(p.lstrip("0") or "0" for p in parts))   # 45.0.0.010 read as decimal
+            if plain and _value_hash("ip", plain) not in keys:
+                keys.append(_value_hash("ip", plain))
+        return keys
+    labels = name.lower().rstrip(".").split(".")
+    keys = [_value_hash("domain", ".".join(labels))]
+    for i in range(1, len(labels) - 1):
+        parent = ".".join(labels[i:])
+        if _shared(parent):
+            break
+        if parent not in _SAFE_DOMAINS:
+            keys.append(_value_hash("domain", parent))
+    return keys
 
 
 def _forms(value: str, words: bool = True) -> list[str]:
@@ -729,6 +791,8 @@ def _forms(value: str, words: bool = True) -> list[str]:
     kind = _kind(bare)
     if kind == "url":
         return keys + _url_keys(bare)
+    if kind == "ip":                                  # 45.0.0.07 is 45.0.0.7 too
+        return keys + [_value_hash(kind, bare)] + _domain_keys(bare)
     if kind == "domain":
         return keys + _domain_keys(bare)
     return keys + [_value_hash(kind, bare)]
@@ -928,7 +992,7 @@ _HOSTED = ("github.com", "raw.githubusercontent.com", "gist.githubusercontent.co
 # the text before it checked separately, so a 4 MB command stays linear.
 # The lookahead lets the regex skip, at C speed, every character no host starts with (5x on 4 MB).
 _HOSTED_RE = _LazyRe(
-    r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
+    r"(?=[gorfw])(?:www\.)?(?:" + "|".join(map(re.escape, _HOSTED)) + r")\.?(?::443|:80)?/[^\s'\"<>?#&;|`()\\,]+", re.I)
 # The text before the host: an optional scheme and userinfo, after a character that cannot be part of
 # a host. No ? # or / in the userinfo: in https://evil.example?@github.com/x the host is evil.example.
 # Read backwards from the host, so it is one anchored match, not a search from 270 start positions
@@ -959,7 +1023,7 @@ def _hosted_forms(link: str) -> list[str]:
     """The URLs a corpus row for this link could have been stored under."""
     rest = re.sub(r"^https?://", "", link, flags=re.I)
     authority, _, path = rest.partition("/")
-    host = re.sub(r"^www\.|:\d+$", "", authority.rsplit("@", 1)[-1].lower())
+    host = re.sub(r"^www\.|:\d+$", "", authority.rsplit("@", 1)[-1].lower()).rstrip(".")   # github.com.
     path = path.rstrip("/.")
     forms = [f"{host}/{path}"]
     if host == "github.com" and path.endswith(".git"):
@@ -3732,7 +3796,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
               + ". Indicator checks still ran.")
     hosted = _hosted_links(command)
     hosted_hits = _check_hosted(_reaching_values(_strip_data_heredocs(command), hosted)) if hosted else []
-    hits = _check_all(_extract_indicators(command, shell=True))
+    hits = _check_all(_extract_indicators(command, shell=True, hosted=hosted))
     if not hits and not hosted_hits:
         return
 
