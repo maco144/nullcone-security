@@ -138,7 +138,7 @@ def _value_hash(kind: str, value: str) -> str:
 
 
 def _kind(value: str) -> str:
-    if "://" in value:
+    if "://" in value or _RE_URL.match(value):
         return "url"
     if _RE_SHA256.fullmatch(value):
         return "hash_sha256"
@@ -345,7 +345,8 @@ def _domains(text: str):
 
 
 # ws/wss (0.1.8): WebSocket C2 is real (TunnelVX, 2026-12), and the corpus stores those URLs.
-_RE_URL = _LazyRe(r'(?:https?|wss?)://[^\s\'"<>]+', re.I)      # HTTP:// is the same request
+# HTTP:// is the same request, and so is http:/host (curl and browsers add the slash).
+_RE_URL = _LazyRe(r'(?:https?|wss?):/+[^\s\'"<>]+', re.I)
 _RE_SHA256 = _LazyRe(r'\b[a-fA-F0-9]{64}\b')
 # Shell operators inside or against a URL (0.1.16). With no space before a pipe, the URL was looked
 # up with the next command attached and never matched, so the part before the operator is too.
@@ -520,8 +521,8 @@ def _extract_indicators(text: str, shell: bool = False, words: bool = True) -> d
             ind["url"] |= _url_spellings(url, shell)
             if _RE_DOMAIN.fullmatch(host):
                 ind["domain"].add(host)
-            elif not shell:
-                ind["ip"] |= _alt_ips(host)
+            elif _ipv4(host) and not _ipv4(host).startswith(_SAFE_IP_PREFIXES):
+                ind["ip"].add(host)                     # http://45.7/ is 45.0.0.7, never a version
             op = _URL_OP_RE.search(url) if shell else None
             # Right after a quote the operator is part of the URL, not the shell's.
             if op and text[m.start() - 1:m.start()] not in ("'", '"'):
@@ -646,14 +647,37 @@ def _alt_ips(text: str) -> set[str]:
             continue
         parts = s.split(".")
         plain = all(p.isdigit() and (p == "0" or p[0] != "0") for p in parts)
-        if not (plain and 1 < len(parts) < 4 and int(parts[-1]) <= 255):
+        # 45.7 alone as a word is 45.0.0.7 to curl; after == or @ it is a version.
+        alone = m.start() == 0 or text[m.start() - 1] in " \t\n'\""
+        if alone or not (plain and 1 < len(parts) < 4 and int(parts[-1]) <= 255):
             found.add(s)
     return found
 
 
+_DEFAULT_PORTS = {"http": "80", "ws": "80", "https": "443", "wss": "443"}
+
+
+def _dot_free(path: str) -> str:
+    """path with its . and .. segments resolved, as RFC 3986 (5.2.4) has a client send it."""
+    if "." not in path:
+        return path
+    out = []
+    segs = path.split("/")
+    for i, seg in enumerate(segs[1:] if path.startswith("/") else segs):
+        if seg == "..":
+            if out:
+                out.pop()
+        elif seg != ".":
+            out.append(seg)
+        if seg in (".", "..") and i == len(segs) - (2 if path.startswith("/") else 1):
+            out.append("")                            # /a/. is /a/
+    return ("/" if path.startswith("/") else "") + "/".join(out)
+
+
 def _url_keys(url: str) -> list[str]:
     """The URL as written, and as a server reads it: lower-case scheme and host, the host's %xx and
-    number spellings decoded, no runs of / in the path, %xx decoded, no fragment."""
+    number spellings decoded, no default port, no runs of / or . and .. segments in the path, %xx
+    decoded, no fragment."""
     from urllib.parse import unquote
     forms, keys = [url], []
     m = _URL_PARTS_RE.match(url)
@@ -662,7 +686,11 @@ def _url_keys(url: str) -> list[str]:
         host = unquote(host).lower()
         name, colon, port = host.rpartition(":") if ":" in host and host.rpartition(":")[2].isdigit() else (host, "", "")
         name = _ipv4(name) or name
-        forms.append(f"{scheme.lower()}://{name}{colon}{port}{_SLASHES_RE.sub('/', unquote(path))}{unquote(query)}")
+        scheme = scheme.lower()
+        if _DEFAULT_PORTS.get(scheme) == port.lstrip("0"):
+            colon = port = ""
+        path = _dot_free(_SLASHES_RE.sub("/", unquote(path)))
+        forms.append(f"{scheme}://{name}{colon}{port}{path}{unquote(query)}")
         if "%" in m.group(2):                         # the host itself, which the text never spells
             keys += _domain_keys(name)
     for f in dict.fromkeys(forms):

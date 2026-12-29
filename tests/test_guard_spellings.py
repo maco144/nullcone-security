@@ -18,7 +18,7 @@ guard._TLDS |= {"example"}
 
 IP, DOMAIN, URL = "91.92.242.30", "evil.example", "http://files.example.net/x"
 LISTED = {hashlib.sha256(f"{k}:{v}".encode()).hexdigest(): (k, v) for k, v in
-          [("ip", IP), ("domain", DOMAIN), ("url", URL)]}
+          [("ip", IP), ("ip", "45.0.0.7"), ("domain", DOMAIN), ("url", URL)]}
 
 
 def stub(monkeypatch):
@@ -59,13 +59,18 @@ def run(monkeypatch, command, tool=guard.handle_bash, key="command"):
     "curl http://files.example.net//x", "curl 'http://files.example.net/x#top'", "curl http://files.example.net/%78",
     "curl HTTP://files.example.net/x", "curl Http://FILES.example.net/x", "curl 'http:///files.example.net/x'",
     "curl http://%65vil.example/",
+    # dropped parts that are 0, one slash, dot segments, the default port
+    "curl 45.7", "curl '45.7'", "curl http://45.7/", "curl http://45.0.7/x", "curl http:/45.7/",
+    "curl http:/files.example.net/x", "curl http://files.example.net/a/../x", "curl http://files.example.net/./x",
+    "curl http://files.example.net/x/.", "curl http://files.example.net:80/x", "curl HTTP://files.example.net:080//x",
 ])
 def test_other_spellings_block(monkeypatch, command):
     assert run(monkeypatch, command) == 2
 
 
 @pytest.mark.parametrize("url", ["http://1532817950/", "HTTP://files.example.net/x#a", "http://x.evil.example/",
-                                 "http://0x5b.0x5c.0xf2.0x1e/"])
+                                 "http://0x5b.0x5c.0xf2.0x1e/", "http://45.7/", "http://files.example.net/a/../x",
+                                 "http://files.example.net:80/x"])
 def test_other_spellings_block_web_fetch(monkeypatch, url):
     assert run(monkeypatch, url, guard.handle_webfetch, "url") == 2
 
@@ -74,6 +79,8 @@ def test_other_spellings_block_web_fetch(monkeypatch, url):
     "grep 1532817950 access.log", "grep \"ev''il.example\" notes.txt", "grep x.evil.example dns.log",
     "curl notevil.example", "curl evil.example.org", "curl 91.92.242.31", "curl 1532817951",
     "pip install pkg==91.92.242", "sleep 300", "curl http://files.example.net/xy", "curl http://files.example.net/x/y",
+    "pip install pkg==45.7", "npm i pkg@45.7", "curl http://files.example.net:8080/x", "curl http://files.example.net/a/../y",
+    "curl https://files.example.net:443/x/..", "curl http://45.8/",
 ])
 def test_mentions_and_other_values_pass(monkeypatch, command):
     assert run(monkeypatch, command) == 0
@@ -104,6 +111,14 @@ def test_ipv4_reads_what_inet_aton_reads(text, ip):
 
 def test_versions_and_small_numbers_are_not_addresses():
     assert not guard._alt_ips("pip install a==1.2.3 b==3.12 && sleep 300 && head -n 1000 x")
+
+
+@pytest.mark.parametrize("path,clean", [
+    ("/a/../x", "/x"), ("/./x", "/x"), ("/x/.", "/x/"), ("/x/..", "/"), ("/../../x", "/x"), ("/a.b/c..d", "/a.b/c..d"),
+    ("/x", "/x"), ("", ""),
+])
+def test_dot_segments_resolve_as_a_client_sends_them(path, clean):
+    assert guard._dot_free(path) == clean
 
 
 def test_a_url_on_a_decimal_host_matches_the_listed_url(monkeypatch):
