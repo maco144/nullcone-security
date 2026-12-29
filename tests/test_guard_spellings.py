@@ -1,4 +1,4 @@
-"""A listed address written another way still blocks (task 1175).
+"""A listed address written another way still blocks.
 
 A resolver, a shell and a web server each read some spellings of an address as the listed one: the
 address as one number, in hex or octal; quotes or a backslash inside a name; a name under a listed
@@ -164,7 +164,7 @@ SHARED = ["github.io", "pages.dev", "trycloudflare.com", "ngrok-free.app", "netl
 
 @pytest.mark.parametrize("host", SHARED)
 def test_a_listed_shared_host_blocks_only_itself(monkeypatch, host):
-    """If a shared host is ever listed, the sites under it are other people's (task 1313)."""
+    """If a shared host is ever listed, the sites under it are other people's."""
     monkeypatch.setitem(LISTED, hashlib.sha256(f"domain:{host}".encode()).hexdigest(), ("domain", host))
     assert run(monkeypatch, f"curl https://{host}/") == 2
     assert run(monkeypatch, f"curl https://alice.{host}/x") == 0

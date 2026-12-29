@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import urllib.parse         # urllib.request (+ ssl, http.client, email) is ~30 ms: imported only where used
@@ -298,7 +299,7 @@ def _check_prompt_injection(text: str, chat_tokens: bool = True) -> Optional[str
 # ---------------------------------------------------------------------------
 
 # Both start on a character class, so the engine skips other text fast: a \b first cost 0.15 s each on
-# 4 MB of punctuation (task 1313).
+# 4 MB of punctuation.
 _RE_IPV4 = _LazyRe(
     r'(?=[0-9])\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b'
 )
@@ -608,7 +609,7 @@ def _check_all(indicators: dict[str, set[str]]) -> list[dict]:
     return hits
 
 
-# Other spellings of a listed value (task 1175). A resolver reads 1549595166, 0x5b.0x5c.0xf2.0x1e and
+# Other spellings of a listed value. A resolver reads 1549595166, 0x5b.0x5c.0xf2.0x1e and
 # 0133.0134.0362.036 as 91.92.242.30; a shell turns ev''il.example and ev\\il.example into evil.example;
 # x.evil.example is on evil.example's servers; HTTP://, //, #frag and %xx change nothing a server sees.
 # Only hashes of these forms leave the machine, as for every lookup. A one-label parent (a TLD) never.
@@ -721,7 +722,7 @@ def _url_keys(url: str) -> list[str]:
 
 # Hosts where anybody can have a name: alice.github.io is Alice's, not GitHub's, and x.co.uk is
 # nobody's in particular. A listed one blocks only itself; the walk up from a name stops below it,
-# so one listed shared host never blocks every site under it (task 1313). The Public Suffix List
+# so one listed shared host never blocks every site under it. The Public Suffix List
 # (public-suffixes.txt, from scripts/update_tlds.py) and what it lacks, with the same rules: *.x
 # is every name directly under x, !y an exception to that.
 _OTHER_SUFFIXES = """
@@ -3992,30 +3993,112 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
 #
 # WHY: Claude Code auto-updates plugins only from marketplaces with auto-update on, which is off by
 # default for one that isn't Anthropic's (code.claude.com/docs/en/plugins/loading#when-auto-update-runs).
-# On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out (task 1362). Everything here is read on
-# this machine, from the files that docs page names; nothing is sent anywhere.
+# On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out. Everything here is read on this machine,
+# from the files that docs page names; nothing is sent anywhere. When a fact can't be read, no note.
 
 _RELEASED = "2026-12-29"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
 _OLD_DAYS = 14                    # an install this old may have missed releases
 _NOTE_EVERY_DAYS = 7
+_READ_MAX = 5 * 1024 * 1024
 _PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_STAMP = "update-note-"
+_UNREADABLE = None
 
 
 def _days_since(day: str) -> float:
     return (time.time() - time.mktime(time.strptime(day[:10], "%Y-%m-%d"))) / 86400
 
 
-def _read_json(path: str) -> dict:
+def _read_json(path: str):
+    """{} when there is no such file; _UNREADABLE (None) when it is there but not a regular file of
+    5 MB at most holding a JSON object. O_NONBLOCK: opening a FIFO must not hang the prompt."""
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
         return {}
+    except OSError:
+        return _UNREADABLE
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _READ_MAX:
+            return _UNREADABLE
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(_READ_MAX + 1)
+        data = json.loads(raw.decode("utf-8-sig")) if len(raw) <= _READ_MAX else None
+        return data if isinstance(data, dict) else _UNREADABLE
+    except (OSError, ValueError):
+        return _UNREADABLE
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _env_on(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_MANAGED_DIR = {"darwin": "/Library/Application Support/ClaudeCode",
+                "win32": r"C:\Program Files\ClaudeCode"}.get(sys.platform, "/etc/claude-code")
+
+
+def _managed_settings() -> list:
+    """Managed settings files, strongest first: drop-ins merge over managed-settings.json, later
+    names winning. MDM and server-managed settings aren't files we can read."""
+    base = _MANAGED_DIR
+    try:
+        drop = sorted((n for n in os.listdir(os.path.join(base, "managed-settings.d"))
+                       if n.endswith(".json") and not n.startswith(".")), reverse=True)
+    except OSError:
+        drop = []
+    return [os.path.join(base, "managed-settings.d", n) for n in drop] + [os.path.join(base, "managed-settings.json")]
+
+
+def _claim_week(folder: str) -> bool:
+    """True for the one call that may show this week's note. A stamp from the last 7 days, or this
+    ISO week's file already there, says no; O_CREAT|O_EXCL makes the claim atomic across sessions.
+    A stamp dated in the future counts as expired (a clock set back must not silence it for good)."""
+    now, week = time.time(), _STAMP + time.strftime("%G-W%V")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        names = [n for n in os.listdir(folder) if n.startswith(_STAMP) or n == "update-note"]
+    except OSError:
+        return False
+    for n in names:
+        try:
+            if 0 <= now - os.stat(os.path.join(folder, n)).st_mtime < _NOTE_EVERY_DAYS * 86400:
+                return False
+        except OSError:
+            pass
+    try:
+        os.close(os.open(os.path.join(folder, week), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:                           # claimed by another session, or a future stamp
+        path = os.path.join(folder, week)
+        try:                                          # future-dated: the one session that moves it
+            if os.stat(path).st_mtime - now <= 60:    # aside takes the week
+                return False
+            os.replace(path, f"{path}.old-{os.getpid()}")
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except OSError:
+            return False
+        names.append(f"{week}.old-{os.getpid()}")
+    except OSError:
+        return False
+    for n in names:
+        if n != week:
+            try:
+                os.remove(os.path.join(folder, n))
+            except OSError:
+                pass
+    return True
 
 
 def _update_note(cwd: str = "") -> None:
     if _days_since(_RELEASED) < _OLD_DAYS:            # the usual case: no file is touched
+        return
+    # a run without a user to read it (claude -p, the SDKs) leaves the week's note alone
+    entry = os.getenv("CLAUDE_CODE_ENTRYPOINT", "")
+    if entry.startswith("sdk-") or entry == "mcp" or os.getenv("NULLCONE_UPDATE_NOTE", "").strip() == "0":
         return
     # an installed copy lives at <plugins>/cache/<marketplace>/<plugin>/<version>; any other copy
     # (a checkout, --plugin-dir) is updated by whoever put it there
@@ -4024,35 +4107,39 @@ def _update_note(cwd: str = "") -> None:
     if os.path.basename(cache) != "cache":
         return
     plugins = os.path.dirname(cache)
-    stamp = os.path.join(os.getenv("CLAUDE_PLUGIN_DATA") or os.path.join(
-        os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")), "nullcone"), "update-note")
-    try:
-        if time.time() - os.path.getmtime(stamp) < _NOTE_EVERY_DAYS * 86400:
-            return
-    except OSError:
-        pass
-    try:                                              # checked this week, whatever comes next; no stamp,
-        os.makedirs(os.path.dirname(stamp), exist_ok=True)       # no note: never once a prompt
-        with open(stamp, "w"):
-            pass
-    except OSError:
+    if os.getenv("CLAUDE_CODE_PLUGIN_SEED_DIR"):     # an admin's seed folder: its owner updates it
         return
-    known = _read_json(os.path.join(plugins, "known_marketplaces.json")).get(marketplace)
-    known = known if isinstance(known, dict) else {}
+    data = os.getenv("CLAUDE_PLUGIN_DATA") or os.path.join(
+        os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")), "nullcone")
+    if not _claim_week(data):                         # claimed whatever comes next: files are read
+        return                                        # once a week at most, never once a prompt
+    known = _read_json(os.path.join(plugins, "known_marketplaces.json"))
+    known = known.get(marketplace) if known else None
+    if not isinstance(known, dict):                   # no entry read: nothing to say about it
+        return
     config = os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    settings = [os.path.join(config, "settings.json")]
+    settings = _managed_settings()
     if cwd:
-        settings = [os.path.join(cwd, ".claude", n) for n in ("settings.local.json", "settings.json")] + settings
-    declared = [_read_json(f).get("extraKnownMarketplaces") for f in settings]
-    declared = [d.get(marketplace) for d in declared if isinstance(d, dict)]
-    for entry in (*declared, known):                  # Claude Code's own order; then off by default
-        if isinstance(entry, dict) and isinstance(entry.get("autoUpdate"), bool):
-            if entry["autoUpdate"]:
-                return
+        settings += [os.path.join(cwd, ".claude", n) for n in ("settings.local.json", "settings.json")]
+    settings.append(os.path.join(config, "settings.json"))
+    auto = None
+    for f in settings:                                # Claude Code's order, then the toggle
+        d = _read_json(f)
+        if d is _UNREADABLE:
+            return                                    # it may turn updates on: don't guess
+        d = d.get("extraKnownMarketplaces")
+        d = d.get(marketplace) if isinstance(d, dict) else None
+        if isinstance(d, dict) and isinstance(d.get("autoUpdate"), bool):
+            auto = d["autoUpdate"]
             break
-    mine = str(_read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")).get("version", ""))
+    if auto is None:
+        auto = known.get("autoUpdate", False)         # off by default for a marketplace not Anthropic's
+    if auto is not False:
+        return
+    mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
+    mine = str(mine.get("version", ""))
     where = known.get("installLocation")
-    listed = _read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) \
+    listed = (_read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) or {}) \
         if isinstance(where, str) and os.path.isabs(where) else {}
     entries = listed.get("plugins")
     newer = next((str(p.get("version", "")) for p in (entries if isinstance(entries, list) else [])
@@ -4068,11 +4155,15 @@ def _update_note(cwd: str = "") -> None:
         except ValueError:
             pass
         news = "newer versions may be out"
+    # these turn plugin auto-update off whatever the toggle says, so it is no step to give
+    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not any(
+        os.getenv(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     _USER_NOTES.append(
         f"Nullcone {mine or 'here'} is from {_RELEASED} and {news}. Automatic updates are off for the "
-        f"'{marketplace}' marketplace. To turn them on: /plugin, Marketplaces, {marketplace}, auto-update. "
-        f"To update now: claude plugin update {plugin}@{marketplace}, then /reload-plugins. "
-        f"(Shown at most once a week.)")
+        f"'{marketplace}' marketplace. "
+        + (f"To turn them on: /plugin, Marketplaces, {marketplace}, auto-update. " if toggle else "")
+        + f"To update now: claude plugin update {plugin}@{marketplace}, then /reload-plugins. "
+        f"(Shown at most once a week; NULLCONE_UPDATE_NOTE=0 turns this off.)")
 
 
 def handle_prompt_submit(data: dict) -> None:
