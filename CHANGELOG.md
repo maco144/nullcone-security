@@ -2,6 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
+- 0.1.33 (2026-12-29): The guard identifies the plugin's own MCP tools by their server and full name, and checks all other MCP tools; the update note follows Claude Code's reading of CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and stays silent when managed settings can't be listed.
 - 0.1.32 (2026-12-29): Once a week at most, also with several sessions open, the plugin tells you when it is old and it read that automatic updates are off (silent in `claude -p` runs, for a seed folder, or with `NULLCONE_UPDATE_NOTE=0`); an empty or cut-off public-suffixes.txt gives the same note as a missing one; the guides say how to turn updates on.
 - 0.1.31 (2026-12-29): A listed shared host or domain ending blocks only itself, not every site under it; the guard reads these from the Public Suffix List and a short list of its own; more spellings of a listed address are read as the address; long commands are checked faster.
 - 0.1.30 (2026-12-28): A listed address, name or link written another way blocks too.

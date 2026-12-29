@@ -3878,6 +3878,27 @@ def handle_write_edit(tool_input: dict) -> None:
 # (a url/endpoint/host-shaped key, a value that is nothing but a URL) or in a command/code
 # field (classified like a Bash command). Free text (queries, notes, document bodies) only
 # MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
+# Own tools, by Claude Code's mcp_server {name, source} and the full name:
+#   source "plugin": server "plugin:nullcone:nullcone" and a name in _OWN_MCP_TOOLS;
+#   source "user"/"local": server "nullcone", the name for adding it by hand;
+#   no mcp_server object: a name in _OWN_MCP_TOOLS.
+# All other tools are checked.
+
+_OWN_MCP_TOOLS = frozenset(
+    "mcp__plugin_nullcone_nullcone__" + t
+    for t in ("lookup_ioc", "recent_threats", "search_by_type", "get_stats", "poll_since", "submit_ioc")
+)
+
+
+def _own_mcp_tool(tool_name: str, server=None) -> bool:
+    if not isinstance(server, dict):
+        return tool_name in _OWN_MCP_TOOLS
+    source, name = server.get("source"), server.get("name")
+    if source == "plugin":
+        return name == "plugin:nullcone:nullcone" and tool_name in _OWN_MCP_TOOLS
+    if source in ("user", "local"):
+        return name == "nullcone" and tool_name.startswith("mcp__nullcone__")
+    return False
 
 _MCP_DEST_KEY = _LazyRe(
     r"(?:^|[_-])(?:urls?|uris?|href|links?|endpoints?|hosts?|hostname|domains?|address|addr|ips?"
@@ -3942,8 +3963,9 @@ def _mcp_split(tool_input: dict):
     return reaching, text_ind, code_fields, hosted
 
 
-def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "") -> None:
-    if not isinstance(tool_input, dict) or "nullcone" in tool_name.lower():
+def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str = "",
+               server=None) -> None:
+    if not isinstance(tool_input, dict) or _own_mcp_tool(tool_name, server):
         return
     _SHLEX_SPENT[0] = 0
     # 0.1.11: a command/code field that would load or run a poisoned artifact. Shell fields are
@@ -4038,19 +4060,27 @@ def _env_on(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_set(name: str) -> bool:
+    """Set at all: how Claude Code reads CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ("0" too)."""
+    return bool(os.getenv(name))
+
+
 _MANAGED_DIR = {"darwin": "/Library/Application Support/ClaudeCode",
                 "win32": r"C:\Program Files\ClaudeCode"}.get(sys.platform, "/etc/claude-code")
 
 
-def _managed_settings() -> list:
+def _managed_settings() -> list | None:
     """Managed settings files, strongest first: drop-ins merge over managed-settings.json, later
-    names winning. MDM and server-managed settings aren't files we can read."""
+    names winning; None when the drop-in folder is there but can't be listed. MDM and
+    server-managed settings aren't files we can read."""
     base = _MANAGED_DIR
     try:
         drop = sorted((n for n in os.listdir(os.path.join(base, "managed-settings.d"))
                        if n.endswith(".json") and not n.startswith(".")), reverse=True)
-    except OSError:
+    except FileNotFoundError:                         # no folder: no drop-ins
         drop = []
+    except OSError:                                   # there but unlisted: it may turn updates on
+        return None
     return [os.path.join(base, "managed-settings.d", n) for n in drop] + [os.path.join(base, "managed-settings.json")]
 
 
@@ -4118,6 +4148,8 @@ def _update_note(cwd: str = "") -> None:
         return
     config = os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     settings = _managed_settings()
+    if settings is None:
+        return                                        # as for a file that can't be read
     if cwd:
         settings += [os.path.join(cwd, ".claude", n) for n in ("settings.local.json", "settings.json")]
     settings.append(os.path.join(config, "settings.json"))
@@ -4134,8 +4166,8 @@ def _update_note(cwd: str = "") -> None:
     if auto is None:
         auto = known.get("autoUpdate", False)         # off by default for a marketplace not Anthropic's
     # these turn plugin auto-update off whatever the toggle says, so the toggle is no step to give
-    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not any(
-        _env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
+    off = any(_env_on(v) for v in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES"))
+    toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not (off or _env_set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     if auto is not False and not (auto is True and not toggle):
         return
     mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
@@ -4392,7 +4424,7 @@ def main():
             elif tool_name in ("Write", "Edit"):
                 handle_write_edit(tool_input)
             elif tool_name.startswith("mcp__"):
-                handle_mcp(tool_name, tool_input, cwd, session_id)
+                handle_mcp(tool_name, tool_input, cwd, session_id, data.get("mcp_server"))
         elif event == "PreSkillShellCommand":
             # A skill's / slash command's load-time shell lines (!`cmd`, ```! blocks) run
             # BEFORE the model sees the skill and never pass through PreToolUse. Until 0.1.3
