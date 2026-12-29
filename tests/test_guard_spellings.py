@@ -242,3 +242,54 @@ def test_the_shipped_suffix_file_names_its_licence():
     assert "https://publicsuffix.org" in head and "https://mozilla.org/MPL/2.0/" in head
 
     assert (_P.parents[2] / "scripts" / "update_tlds.py").read_text().count(repr(guard._SUFFIX_END)[1:-1]) == 1
+
+
+def _update_tlds():
+    spec = importlib.util.spec_from_file_location("update_tlds", _P.parents[2] / "scripts" / "update_tlds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_update_script_holds_back_new_rules_on_or_under_a_listed_domain():
+    asked = []
+    listed = lambda d: asked.append(d) or d in {"evil.example", "bad.example"}
+    rules = ["co.uk", "x.evil.example", "*.bad.example", "!www.bad.example", "fine.example"]
+    kept, held = _update_tlds().review_added(rules, {"co.uk"}, listed)
+    assert kept == ["!www.bad.example", "fine.example"]
+    assert held == [("x.evil.example", "evil.example"), ("*.bad.example", "bad.example")]
+    assert "co.uk" not in asked and "example" not in asked and "www.bad.example" not in asked
+
+
+def test_the_update_script_writes_nothing_when_the_live_list_cannot_be_asked(monkeypatch):
+    mod = _update_tlds()
+    monkeypatch.setattr(guard, "_API_URL", "http://127.0.0.1:9")
+    with pytest.raises(SystemExit, match="nothing written"):
+        mod.is_listed("evil.example", guard)
+
+
+def test_the_update_script_stops_when_the_live_list_has_no_row_for_the_known_entry(monkeypatch):
+    mod = _update_tlds()
+    assert mod.KNOWN[1] in (_P.parents[1] / "README.md").read_text()
+    asked = []
+    monkeypatch.setattr(mod, "is_listed", lambda d, g, kind="domain": asked.append((kind, d)) or False)
+    with pytest.raises(SystemExit, match="nothing written"):
+        mod.check_live_list(guard)
+    assert asked == [mod.KNOWN]
+
+
+def test_the_update_script_changes_no_file_when_a_write_fails(tmp_path, monkeypatch):
+    mod = _update_tlds()
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_text("old a"), b.write_text("old b")
+    real = mod.os.replace
+    monkeypatch.setattr(mod.os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("disk")) if d == b else real(s, d))
+    for order in ([(b, "new b", ""), (a, "new a", "")], [(a, "new a", ""), (b, "new b", "")]):
+        with pytest.raises(OSError):
+            mod.write_all(order)
+        assert (a.read_text(), b.read_text()) == ("old a", "old b") and sorted(tmp_path.iterdir()) == [a, b]
+    monkeypatch.undo()
+    a.chmod(0o755)
+    mod.write_all([(a, "new a", ""), (b, "new b", "")])
+    assert a.stat().st_mode & 0o777 == 0o755  # the guard stays executable
+    assert (a.read_text(), b.read_text()) == ("new a", "new b") and sorted(tmp_path.iterdir()) == [a, b]

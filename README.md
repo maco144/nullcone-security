@@ -65,8 +65,9 @@ Everything the plugin runs is Python's standard library, in readable source.
 A release is a tagged version. Claude Code updates an installed plugin only when its version changes, so every change to `plugin/` bumps it:
 
 1. In the same pull request, raise the version in `plugin/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `VERSION` in `plugin/scripts/mcp-server.py`, add a line at the top of `CHANGELOG.md`, and set `_RELEASED` in `plugin/scripts/nullcone-guard.py` to that line's date (the update note counts from it).
-2. Run `python3 -m pytest tests`. `tests/test_release.py` fails if `plugin/` changed since main without a higher version or without the changelog line; `test_versions_agree` fails if the three versions differ.
-3. After the maintainer approves the release and it is merged, tag the merge commit on main: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`, with the version from `CHANGELOG.md`.
+2. If the release refreshes the domain endings, run `python3 scripts/update_tlds.py`. It prints the Public Suffix List rules added since the last `public-suffixes.txt` and checks them against the live list. A rule that needs a review is left out, the others are written, and the script exits 1. Review those rules before the release.
+3. Run `python3 -m pytest tests`. `tests/test_release.py` fails if `plugin/` changed since main without a higher version or without the changelog line; `test_versions_agree` fails if the three versions differ.
+4. After the maintainer approves the release and it is merged, tag the merge commit on main: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`, with the version from `CHANGELOG.md`.
 
 ## API
 
