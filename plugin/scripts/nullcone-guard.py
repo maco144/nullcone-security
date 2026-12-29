@@ -742,7 +742,7 @@ def _suffixes() -> frozenset:
             with open(_SUFFIX_FILE, encoding="utf-8") as f:
                 text = f.read()
             listed = [line for line in text.splitlines() if line and line[:1] != "#"]
-            if len(listed) < _MIN_SUFFIX_RULES or not text.endswith("\n"):
+            if len(listed) < _MIN_SUFFIX_RULES or not text.endswith(_SUFFIX_END):
                 raise ValueError("empty or cut off")  # a short list would let co.uk and the like be looked up
             rules += listed
         except (OSError, ValueError):                 # without the list any parent may be shared:
@@ -754,6 +754,7 @@ def _suffixes() -> frozenset:
 
 
 _SUFFIXES: Optional[frozenset] = None
+_SUFFIX_END = "\n# End of list.\n"                  # scripts/update_tlds.py writes it last
 _MIN_SUFFIX_RULES = 8000                           # the list has ~9,200; scripts/update_tlds.py checks the same
 _SUFFIX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
 
@@ -4013,7 +4014,7 @@ def _read_json(path: str) -> dict:
         return {}
 
 
-def _update_note() -> None:
+def _update_note(cwd: str = "") -> None:
     if _days_since(_RELEASED) < _OLD_DAYS:            # the usual case: no file is touched
         return
     # an installed copy lives at <plugins>/cache/<marketplace>/<plugin>/<version>; any other copy
@@ -4030,19 +4031,31 @@ def _update_note() -> None:
             return
     except OSError:
         pass
+    try:                                              # checked this week, whatever comes next; no stamp,
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)       # no note: never once a prompt
+        with open(stamp, "w"):
+            pass
+    except OSError:
+        return
     known = _read_json(os.path.join(plugins, "known_marketplaces.json")).get(marketplace)
     known = known if isinstance(known, dict) else {}
     config = os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    declared = _read_json(os.path.join(config, "settings.json")).get("extraKnownMarketplaces")
-    declared = declared.get(marketplace) if isinstance(declared, dict) else None
-    for entry in (declared, known):                   # Claude Code's own order; then off by default
+    settings = [os.path.join(config, "settings.json")]
+    if cwd:
+        settings = [os.path.join(cwd, ".claude", n) for n in ("settings.local.json", "settings.json")] + settings
+    declared = [_read_json(f).get("extraKnownMarketplaces") for f in settings]
+    declared = [d.get(marketplace) for d in declared if isinstance(d, dict)]
+    for entry in (*declared, known):                  # Claude Code's own order; then off by default
         if isinstance(entry, dict) and isinstance(entry.get("autoUpdate"), bool):
             if entry["autoUpdate"]:
                 return
             break
     mine = str(_read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")).get("version", ""))
-    listed = _read_json(os.path.join(str(known.get("installLocation", "")), ".claude-plugin", "marketplace.json"))
-    newer = next((str(p.get("version", "")) for p in listed.get("plugins", [])
+    where = known.get("installLocation")
+    listed = _read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) \
+        if isinstance(where, str) and os.path.isabs(where) else {}
+    entries = listed.get("plugins")
+    newer = next((str(p.get("version", "")) for p in (entries if isinstance(entries, list) else [])
                   if isinstance(p, dict) and p.get("name") == plugin), "")
     _as_tuple = lambda v: tuple(int(n) for n in v.split(".")) if re.fullmatch(r"\d+(\.\d+)*", v) else ()
     if _as_tuple(newer) > _as_tuple(mine):
@@ -4055,12 +4068,6 @@ def _update_note() -> None:
         except ValueError:
             pass
         news = "newer versions may be out"
-    try:                                              # no stamp, no note: never once a prompt
-        os.makedirs(os.path.dirname(stamp), exist_ok=True)
-        with open(stamp, "w"):
-            pass
-    except OSError:
-        return
     _USER_NOTES.append(
         f"Nullcone {mine or 'here'} is from {_RELEASED} and {news}. Automatic updates are off for the "
         f"'{marketplace}' marketplace. To turn them on: /plugin, Marketplaces, {marketplace}, auto-update. "
@@ -4306,8 +4313,11 @@ def main():
                             on_block=lambda blocked: _safe_report(data, blocked),
                             cwd=cwd, session_id=session_id)
         elif event == "UserPromptSubmit":
+            try:                                # never in the way of the prompt check
+                _update_note(cwd)
+            except Exception:
+                pass
             handle_prompt_submit(data)
-            _update_note()
     except Exception as e:
         if event == "PreSkillShellCommand":
             # Fail closed here: nobody is watching a load-time line, and the skill still

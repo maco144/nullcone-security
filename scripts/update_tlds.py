@@ -68,7 +68,7 @@ def suffixes_update():
     body = (f"# Public Suffix List (https://publicsuffix.org), under the Mozilla Public License 2.0"
             f" (https://mozilla.org/MPL/2.0/), {version.group(1) if version else 'no version'}."
             " Rules of two or more labels. Refresh with scripts/update_tlds.py.\n"
-            + "\n".join(rules) + "\n")
+            + "\n".join(rules) + "\n# End of list.\n")
     return lambda: (SUFFIXES.write_text(body, encoding="utf-8"), print(f"{len(rules)} public suffix rules"))
 
 

@@ -111,3 +111,31 @@ def test_the_note_reaches_the_user_and_not_claude(tmp_path, monkeypatch, capsys)
     guard._deliver_notes("UserPromptSubmit")
     out = json.loads(capsys.readouterr().out)
     assert "Nullcone 0.1.25" in out["systemMessage"] and "hookSpecificOutput" not in out
+
+
+def test_project_settings_that_turn_it_on_give_no_note(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch, listed="0.1.31")
+    project = tmp_path / "project" / ".claude"
+    project.mkdir(parents=True)
+    (project / "settings.json").write_text(json.dumps({"extraKnownMarketplaces": {"nullcone": {"autoUpdate": True}}}))
+    guard._USER_NOTES.clear()
+    guard._update_note(str(tmp_path / "project"))
+    assert not guard._USER_NOTES
+
+
+def test_a_relative_install_location_is_not_read_from_the_project(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch)
+    known = tmp_path / "plugins" / "known_marketplaces.json"
+    known.write_text(json.dumps({"nullcone": {"installLocation": "marketplaces/nullcone", "lastUpdated": "x"}}))
+    (tmp_path / "plugins" / "marketplaces" / "nullcone" / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"plugins": [{"name": "nullcone", "version": "9.9.9"}]}))
+    monkeypatch.chdir(tmp_path / "plugins")
+    [text] = note(guard)
+    assert "9.9.9" not in text and "may be out" in text
+
+
+def test_a_marketplace_file_without_a_plugin_list_still_gives_the_note(tmp_path, monkeypatch):
+    guard = install(tmp_path, monkeypatch)
+    (tmp_path / "plugins" / "marketplaces" / "nullcone" / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"plugins": 1}))
+    assert note(guard)

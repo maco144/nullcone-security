@@ -224,7 +224,8 @@ def test_without_the_suffix_file_only_the_name_itself_is_looked_up(monkeypatch):
 
 
 @pytest.mark.parametrize("text", ["", "# header only\n", "# h\nco.uk\ngithub.io\n",
-                                  "# h\n" + "a.b\n" * 8999 + "a.b"])     # empty, short, cut off mid-line
+                                  "# h\n" + "a.b\n" * 8999 + "a.b",     # empty, short, cut off mid-line,
+                                  "# h\n" + "a.b\n" * 9000])            # or at a line's end
 def test_an_empty_or_cut_off_suffix_file_is_treated_as_missing(monkeypatch, tmp_path, text):
     f = tmp_path / "public-suffixes.txt"
     f.write_text(text, encoding="utf-8")
@@ -239,3 +240,5 @@ def test_an_empty_or_cut_off_suffix_file_is_treated_as_missing(monkeypatch, tmp_
 def test_the_shipped_suffix_file_names_its_licence():
     head = (_P.parent / "public-suffixes.txt").read_text(encoding="utf-8").splitlines()[0]
     assert "https://publicsuffix.org" in head and "https://mozilla.org/MPL/2.0/" in head
+
+    assert (_P.parents[2] / "scripts" / "update_tlds.py").read_text().count(repr(guard._SUFFIX_END)[1:-1]) == 1
