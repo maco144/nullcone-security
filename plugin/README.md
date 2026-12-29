@@ -8,6 +8,15 @@ There is no account, no API key and nothing to install besides Python 3.9 or lat
 /plugin install nullcone --marketplace maco144/nullcone-security
 ```
 
+## Updates
+
+Claude Code updates plugins by themselves only from marketplaces with auto-update on, and it is off by default for this one ([Claude Code docs](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated)).
+
+- **Turn updates on, once:** run `/plugin`, open the **Marketplaces** tab, select `nullcone` and turn on auto-update.
+- **Update by hand:** run `claude plugin update nullcone@nullcone` in your shell, or choose **Update now** for Nullcone on the **Installed** tab in `/plugin`. Then run `/reload-plugins` or start a new session.
+
+When this copy is over two weeks old and auto-update is off, the plugin says so once a week at most, when you send a prompt. It reads this from Claude Code's own files on your machine and sends nothing. It says nothing when it can't read those files, in `claude -p` runs and for plugins from a seed folder. `NULLCONE_UPDATE_NOTE=0` turns it off.
+
 ## What it checks
 
 | When Claude is about to | The plugin |
@@ -54,7 +63,7 @@ The plugin contacts `nullcone.ai` over HTTPS, and in one case the public npm or 
 
 Nullcone's access logs keep each request with your IP address and the time for up to 90 days. See the [privacy policy](https://nullcone.ai/privacy.html).
 
-File scans happen on your machine. The plugin keeps a small file in your temporary folder so it does not repeat a warning in the same session and, with sharing on, a list of reported hashes in `~/.cache/nullcone`.
+File scans happen on your machine. The plugin keeps a small file in your temporary folder so it does not repeat a warning in the same session, an empty file in its Claude Code data folder (or `~/.cache/nullcone`) to keep the update note to once a week and, with sharing on, a list of reported hashes in `~/.cache/nullcone`.
 
 ## What it does not catch
 
@@ -74,6 +83,7 @@ All are optional environment variables.
 |---|---|---|
 | `NULLCONE_MIN_SEVERITY` | `5` | Ignore listed threats below this severity, from 0 to 10. Any other value uses 5, with a note |
 | `NULLCONE_BLOCK_TIERS` | `community,validated,enterprise` | How well confirmed a threat must be to block. Add `unverified` to block on single reports. An unknown name uses the default, with a note |
+| `NULLCONE_UPDATE_NOTE` | on | Set to `0` to turn off the weekly note about an old copy (see [Updates](#updates)) |
 | `NULLCONE_TELEMETRY` | off | Set to `1` to share blocked skills, as described above |
 | `NULLCONE_API_URL` | `https://nullcone.ai/api` | Use another Nullcone server |
 
@@ -84,6 +94,10 @@ All are optional environment variables.
 - **The tools are missing.** Run `/mcp` and look for `nullcone`.
 
 Questions and security reports: [hi@nullcone.ai](mailto:hi@nullcone.ai) or [GitHub issues](https://github.com/maco144/nullcone-security/issues).
+
+## Third-party data
+
+`scripts/public-suffixes.txt` is taken from the [Public Suffix List](https://publicsuffix.org), under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
 
 ## License
 

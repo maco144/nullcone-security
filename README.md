@@ -7,6 +7,8 @@ claude plugin marketplace add maco144/nullcone-security
 claude plugin install nullcone@nullcone
 ```
 
+Automatic updates are off by default for this marketplace. To turn them on, run `/plugin`, open **Marketplaces**, select `nullcone` and turn on auto-update. To update by hand: `claude plugin update nullcone@nullcone`, then `/reload-plugins`. See [Updates](plugin/README.md#updates).
+
 **[Read the plugin guide](plugin/README.md)** for what it checks, what leaves your machine, what it does not catch, settings and troubleshooting.
 
 ## A block
@@ -62,7 +64,7 @@ Everything the plugin runs is Python's standard library, in readable source.
 
 A release is a tagged version. Claude Code updates an installed plugin only when its version changes, so every change to `plugin/` bumps it:
 
-1. In the same pull request, raise the version in `plugin/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `VERSION` in `plugin/scripts/mcp-server.py`, and add a line at the top of `CHANGELOG.md`.
+1. In the same pull request, raise the version in `plugin/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `VERSION` in `plugin/scripts/mcp-server.py`, add a line at the top of `CHANGELOG.md`, and set `_RELEASED` in `plugin/scripts/nullcone-guard.py` to that line's date (the update note counts from it).
 2. Run `python3 -m pytest tests`. `tests/test_release.py` fails if `plugin/` changed since main without a higher version or without the changelog line; `test_versions_agree` fails if the three versions differ.
 3. After the maintainer approves the release and it is merged, tag the merge commit on main: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`, with the version from `CHANGELOG.md`.
 
@@ -76,6 +78,10 @@ curl "https://nullcone.ai/api/v1/threats?min_severity=7&limit=20"
 ```
 
 Reference: [nullcone.ai/api/docs](https://nullcone.ai/api/docs)
+
+## Third-party data
+
+`plugin/scripts/public-suffixes.txt` is taken from the [Public Suffix List](https://publicsuffix.org), under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
 
 ## License
 

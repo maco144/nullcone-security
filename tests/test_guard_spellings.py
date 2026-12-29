@@ -1,4 +1,4 @@
-"""A listed address written another way still blocks (task 1175).
+"""A listed address written another way still blocks.
 
 A resolver, a shell and a web server each read some spellings of an address as the listed one: the
 address as one number, in hex or octal; quotes or a backslash inside a name; a name under a listed
@@ -164,7 +164,7 @@ SHARED = ["github.io", "pages.dev", "trycloudflare.com", "ngrok-free.app", "netl
 
 @pytest.mark.parametrize("host", SHARED)
 def test_a_listed_shared_host_blocks_only_itself(monkeypatch, host):
-    """If a shared host is ever listed, the sites under it are other people's (task 1313)."""
+    """If a shared host is ever listed, the sites under it are other people's."""
     monkeypatch.setitem(LISTED, hashlib.sha256(f"domain:{host}".encode()).hexdigest(), ("domain", host))
     assert run(monkeypatch, f"curl https://{host}/") == 2
     assert run(monkeypatch, f"curl https://alice.{host}/x") == 0
@@ -221,3 +221,24 @@ def test_without_the_suffix_file_only_the_name_itself_is_looked_up(monkeypatch):
     h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
     assert guard._domain_keys("alice.github.io") == [h("alice.github.io")]
     assert any("public-suffixes.txt could not be read" in n for n in guard._NOTES)
+
+
+@pytest.mark.parametrize("text", ["", "# header only\n", "# h\nco.uk\ngithub.io\n",
+                                  "# h\n" + "a.b\n" * 8999 + "a.b",     # empty, short, cut off mid-line,
+                                  "# h\n" + "a.b\n" * 9000])            # or at a line's end
+def test_an_empty_or_cut_off_suffix_file_is_treated_as_missing(monkeypatch, tmp_path, text):
+    f = tmp_path / "public-suffixes.txt"
+    f.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(guard, "_SUFFIXES", None)
+    monkeypatch.setattr(guard, "_SUFFIX_FILE", str(f))
+    monkeypatch.setattr(guard, "_NOTES", [])
+    h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
+    assert guard._domain_keys("x.example.co.uk") == [h("x.example.co.uk")]
+    assert any("is incomplete" in n for n in guard._NOTES)
+
+
+def test_the_shipped_suffix_file_names_its_licence():
+    head = (_P.parent / "public-suffixes.txt").read_text(encoding="utf-8").splitlines()[0]
+    assert "https://publicsuffix.org" in head and "https://mozilla.org/MPL/2.0/" in head
+
+    assert (_P.parents[2] / "scripts" / "update_tlds.py").read_text().count(repr(guard._SUFFIX_END)[1:-1]) == 1
