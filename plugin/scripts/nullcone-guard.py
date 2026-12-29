@@ -3878,13 +3878,11 @@ def handle_write_edit(tool_input: dict) -> None:
 # (a url/endpoint/host-shaped key, a value that is nothing but a URL) or in a command/code
 # field (classified like a Bash command). Free text (queries, notes, document bodies) only
 # MENTIONS, and gets a note. Nullcone's own tools are skipped: naming IOCs is their job.
-# Claude Code says which server provides a tool (mcp_server {name, source}); its source is
-# what to trust, since a full name alone can be taken by a server from another source. Own:
-#   source "plugin": server "plugin:nullcone:nullcone" and an exact full name below
-#     (plugin "nullcone", server "nullcone" in .mcp.json, tools in mcp-server.py);
-#   source "user"/"local": server "nullcone" (the name the guides tell you to add it under);
-#   no mcp_server at all (older Claude Code): an exact full name below.
-# Anything else (a project's .mcp.json, other sources, a malformed mcp_server) is checked.
+# Own tools, by Claude Code's mcp_server {name, source} and the full name:
+#   source "plugin": server "plugin:nullcone:nullcone" and a name in _OWN_MCP_TOOLS;
+#   source "user"/"local": server "nullcone", the name for adding it by hand;
+#   no mcp_server object: a name in _OWN_MCP_TOOLS.
+# All other tools are checked.
 
 _OWN_MCP_TOOLS = frozenset(
     "mcp__plugin_nullcone_nullcone__" + t
