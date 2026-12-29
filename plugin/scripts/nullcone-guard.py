@@ -229,14 +229,21 @@ def _note(text: str, allowed: str = "") -> None:
     print(text, file=sys.stderr)
 
 
+_USER_NOTES: list[str] = []       # for the user only, not Claude: _update_note
+
+
 def _deliver_notes(event: str) -> None:
-    if not _NOTES:
-        return
-    text = "\n\n".join(f"{n}\n{a}" if a else n for n, a in zip(_NOTES, _ALLOWED))
-    if event == "PreSkillShellCommand":       # takes no additionalContext: tell the user instead
-        print(json.dumps({"systemMessage": text}))
-    else:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    out, user = {}, list(_USER_NOTES)
+    if _NOTES:
+        text = "\n\n".join(f"{n}\n{a}" if a else n for n, a in zip(_NOTES, _ALLOWED))
+        if event == "PreSkillShellCommand":   # takes no additionalContext: tell the user instead
+            user.insert(0, text)
+        else:
+            out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": text}
+    if user:
+        out["systemMessage"] = "\n\n".join(user)
+    if out:
+        print(json.dumps(out))
 
 
 # ---------------------------------------------------------------------------
@@ -734,16 +741,20 @@ def _suffixes() -> frozenset:
         try:
             with open(_SUFFIX_FILE, encoding="utf-8") as f:
                 text = f.read()
-            rules += [line for line in text.splitlines() if line[:1] != "#"]
-        except (OSError, UnicodeError):               # without the list any parent may be shared:
+            listed = [line for line in text.splitlines() if line and line[:1] != "#"]
+            if len(listed) < _MIN_SUFFIX_RULES or not text.endswith("\n"):
+                raise ValueError("empty or cut off")  # a short list would let co.uk and the like be looked up
+            rules += listed
+        except (OSError, ValueError):                 # without the list any parent may be shared:
             rules = ["*"]                             # only the name itself is looked up
-            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read, so domains above "
-                  "a name were not checked. Reinstalling the plugin restores it.")
+            _note("NULLCONE NOTE: the plugin's public-suffixes.txt could not be read or is incomplete, so "
+                  "domains above a name were not checked. Reinstalling the plugin restores it.")
         _SUFFIXES = frozenset(rules)
     return _SUFFIXES
 
 
 _SUFFIXES: Optional[frozenset] = None
+_MIN_SUFFIX_RULES = 8000                           # the list has ~9,200; scripts/update_tlds.py checks the same
 _SUFFIX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public-suffixes.txt")
 
 
@@ -3974,6 +3985,89 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
     _warn_mentions([h for h in hits if h["value"] not in reached])
 
 
+# ---------------------------------------------------------------------------
+# Updates: a note to the user, at most once a week, when this copy is old and won't update itself
+# ---------------------------------------------------------------------------
+#
+# WHY: Claude Code auto-updates plugins only from marketplaces with auto-update on, which is off by
+# default for one that isn't Anthropic's (code.claude.com/docs/en/plugins/loading#when-auto-update-runs).
+# On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out (task 1362). Everything here is read on
+# this machine, from the files that docs page names; nothing is sent anywhere.
+
+_RELEASED = "2026-12-29"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
+_OLD_DAYS = 14                    # an install this old may have missed releases
+_NOTE_EVERY_DAYS = 7
+_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _days_since(day: str) -> float:
+    return (time.time() - time.mktime(time.strptime(day[:10], "%Y-%m-%d"))) / 86400
+
+
+def _read_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _update_note() -> None:
+    if _days_since(_RELEASED) < _OLD_DAYS:            # the usual case: no file is touched
+        return
+    # an installed copy lives at <plugins>/cache/<marketplace>/<plugin>/<version>; any other copy
+    # (a checkout, --plugin-dir) is updated by whoever put it there
+    plugin = os.path.basename(os.path.dirname(_PLUGIN_ROOT))
+    cache, marketplace = os.path.split(os.path.dirname(os.path.dirname(_PLUGIN_ROOT)))
+    if os.path.basename(cache) != "cache":
+        return
+    plugins = os.path.dirname(cache)
+    stamp = os.path.join(os.getenv("CLAUDE_PLUGIN_DATA") or os.path.join(
+        os.path.expanduser(os.getenv("XDG_CACHE_HOME", "~/.cache")), "nullcone"), "update-note")
+    try:
+        if time.time() - os.path.getmtime(stamp) < _NOTE_EVERY_DAYS * 86400:
+            return
+    except OSError:
+        pass
+    known = _read_json(os.path.join(plugins, "known_marketplaces.json")).get(marketplace)
+    known = known if isinstance(known, dict) else {}
+    config = os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    declared = _read_json(os.path.join(config, "settings.json")).get("extraKnownMarketplaces")
+    declared = declared.get(marketplace) if isinstance(declared, dict) else None
+    for entry in (declared, known):                   # Claude Code's own order; then off by default
+        if isinstance(entry, dict) and isinstance(entry.get("autoUpdate"), bool):
+            if entry["autoUpdate"]:
+                return
+            break
+    mine = str(_read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")).get("version", ""))
+    listed = _read_json(os.path.join(str(known.get("installLocation", "")), ".claude-plugin", "marketplace.json"))
+    newer = next((str(p.get("version", "")) for p in listed.get("plugins", [])
+                  if isinstance(p, dict) and p.get("name") == plugin), "")
+    _as_tuple = lambda v: tuple(int(n) for n in v.split(".")) if re.fullmatch(r"\d+(\.\d+)*", v) else ()
+    if _as_tuple(newer) > _as_tuple(mine):
+        news = f"{newer} is out"
+    else:
+        refreshed = str(known.get("lastUpdated", ""))
+        try:
+            if _days_since(refreshed) < _OLD_DAYS:    # the listing is fresh and has nothing newer
+                return
+        except ValueError:
+            pass
+        news = "newer versions may be out"
+    try:                                              # no stamp, no note: never once a prompt
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w"):
+            pass
+    except OSError:
+        return
+    _USER_NOTES.append(
+        f"Nullcone {mine or 'here'} is from {_RELEASED} and {news}. Automatic updates are off for the "
+        f"'{marketplace}' marketplace. To turn them on: /plugin, Marketplaces, {marketplace}, auto-update. "
+        f"To update now: claude plugin update {plugin}@{marketplace}, then /reload-plugins. "
+        f"(Shown at most once a week.)")
+
+
 def handle_prompt_submit(data: dict) -> None:
     prompt = data.get("prompt", "")
     if not prompt or len(prompt) < 15:
@@ -4176,6 +4270,7 @@ def main():
     _SHLEX_SPENT[0] = 0
     _NOTES.clear()
     _ALLOWED.clear()
+    _USER_NOTES.clear()
     for text in _SETTING_NOTES:
         _note(text)
     try:
@@ -4212,6 +4307,7 @@ def main():
                             cwd=cwd, session_id=session_id)
         elif event == "UserPromptSubmit":
             handle_prompt_submit(data)
+            _update_note()
     except Exception as e:
         if event == "PreSkillShellCommand":
             # Fail closed here: nobody is watching a load-time line, and the skill still

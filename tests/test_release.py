@@ -90,3 +90,11 @@ def test_plugin_change_bumps_the_version():
     assert new > old, (f"plugin/ changed since {ref[:7]} ({', '.join(changed[:5])}) but the version is still "
                        f"{'.'.join(map(str, new))}: bump it in plugin.json, marketplace.json and mcp-server.py "
                        "and add a CHANGELOG.md line (README: Releases)")
+
+
+def test_the_guard_knows_this_versions_date():
+    """The update note counts the copy's age from _RELEASED (task 1362)."""
+    top = next(x for x in read("CHANGELOG.md").splitlines() if x.startswith("- "))
+    released = re.search(r'^_RELEASED = "(\d{4}-\d{2}-\d{2})"', read("plugin/scripts/nullcone-guard.py"), re.M)
+    assert released and released.group(1) == LINE.match(top).group(4), \
+        "set _RELEASED in plugin/scripts/nullcone-guard.py to the top CHANGELOG.md line's date"

@@ -221,3 +221,21 @@ def test_without_the_suffix_file_only_the_name_itself_is_looked_up(monkeypatch):
     h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
     assert guard._domain_keys("alice.github.io") == [h("alice.github.io")]
     assert any("public-suffixes.txt could not be read" in n for n in guard._NOTES)
+
+
+@pytest.mark.parametrize("text", ["", "# header only\n", "# h\nco.uk\ngithub.io\n",
+                                  "# h\n" + "a.b\n" * 8999 + "a.b"])     # empty, short, cut off mid-line
+def test_an_empty_or_cut_off_suffix_file_is_treated_as_missing(monkeypatch, tmp_path, text):
+    f = tmp_path / "public-suffixes.txt"
+    f.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(guard, "_SUFFIXES", None)
+    monkeypatch.setattr(guard, "_SUFFIX_FILE", str(f))
+    monkeypatch.setattr(guard, "_NOTES", [])
+    h = lambda v: hashlib.sha256(f"domain:{v}".encode()).hexdigest()
+    assert guard._domain_keys("x.example.co.uk") == [h("x.example.co.uk")]
+    assert any("is incomplete" in n for n in guard._NOTES)
+
+
+def test_the_shipped_suffix_file_names_its_licence():
+    head = (_P.parent / "public-suffixes.txt").read_text(encoding="utf-8").splitlines()[0]
+    assert "https://publicsuffix.org" in head and "https://mozilla.org/MPL/2.0/" in head

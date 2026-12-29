@@ -1,4 +1,4 @@
-# Public Suffix List (publicsuffix.org, MPL 2.0), 2026-12-23_14-22-00_UTC. Rules of two or more labels. Refresh with scripts/update_tlds.py.
+# Public Suffix List (https://publicsuffix.org), under the Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/), 2026-12-23_14-22-00_UTC. Rules of two or more labels. Refresh with scripts/update_tlds.py.
 !city.kawasaki.jp
 !city.kitakyushu.jp
 !city.kobe.jp
