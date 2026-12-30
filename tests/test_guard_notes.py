@@ -105,3 +105,15 @@ def test_notebook_cell_with_a_listed_address_gets_a_note(monkeypatch, capsys):
 def test_hooks_send_notebook_edits_to_the_guard():
     hooks = json.loads((_P.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
     assert any("NotebookEdit" in h["matcher"].split("|") for h in hooks)
+
+
+def test_short_notebook_cell_with_a_listed_address_gets_a_note(monkeypatch, capsys):
+    code, out = hook(monkeypatch, capsys, {"c2.example": True}, hook_event_name="PreToolUse",
+                     tool_name="NotebookEdit", tool_input={"notebook_path": "a.ipynb", "new_source": "!curl c2.example"})
+    assert code == 0 and "c2.example" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_notebook_cell_delete_has_no_source_and_no_note(monkeypatch, capsys):
+    code, out = hook(monkeypatch, capsys, {"c2.example": True}, hook_event_name="PreToolUse",
+                     tool_name="NotebookEdit", tool_input={"notebook_path": "a.ipynb", "edit_mode": "delete"})
+    assert code == 0 and not (out or {}).get("hookSpecificOutput", {}).get("additionalContext")
