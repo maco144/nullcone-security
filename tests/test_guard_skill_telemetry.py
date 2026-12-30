@@ -91,7 +91,8 @@ def main():
         fails.append(f"opted in: want block + 1 POST, got {code}, {len(posts)}")
     else:
         p = dict(posts[0])
-        version = json.load(open(os.path.join(HERE, "..", "plugin", ".claude-plugin", "plugin.json")))["version"]
+        with open(os.path.join(HERE, "..", "plugin", ".claude-plugin", "plugin.json")) as f:
+            version = json.load(f)["version"]
         if p.pop("_ua") != f"nullcone-guard/{version}":
             fails.append("the report's User-Agent must carry this copy's version from plugin.json")
         sent = json.dumps(p)

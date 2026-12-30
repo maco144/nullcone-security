@@ -4060,10 +4060,15 @@ def _read_json(path: str):
 
 
 @functools.lru_cache(maxsize=None)
-def _user_agent(name: str = "nullcone-claude-code-plugin") -> str:
-    """name/X.Y.Z with this copy's version from plugin.json, so the list's server sees which release asks."""
+def _version() -> str:
+    """This copy's version from plugin.json, read once per run; "" if it can't be read or isn't a plain version word."""
     v = (_read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}).get("version")
-    return f"{name}/{v if isinstance(v, str) and re.fullmatch(r'\d+\.\d+\.\d+', v) else 'unknown'}"
+    return v if isinstance(v, str) and re.fullmatch(r"[\w.+-]{1,64}", v) else ""
+
+
+def _user_agent(name: str = "nullcone-claude-code-plugin") -> str:
+    """name/version, so the list's server sees which release asks."""
+    return f"{name}/{_version() or 'unknown'}"
 
 
 def _env_on(name: str) -> bool:
@@ -4180,8 +4185,7 @@ def _update_note(cwd: str = "") -> None:
     toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not (off or _env_set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     if auto is not False and not (auto is True and not toggle):
         return
-    mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
-    mine = str(mine.get("version", ""))
+    mine = _version()
     where = known.get("installLocation")
     listed = (_read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) or {}) \
         if isinstance(where, str) and os.path.isabs(where) else {}
