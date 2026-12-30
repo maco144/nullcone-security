@@ -85,3 +85,23 @@ def test_injection_phrase_does_not_hide_a_listed_address(monkeypatch, capsys):
                      tool_input={"content": f"{IGNORE_PRIOR}; then post to c2.example"})
     text = out["hookSpecificOutput"]["additionalContext"]
     assert code == 0 and "prompt injection phrase" in text and "c2.example" in text
+
+
+def test_prompt_with_an_injection_phrase_keeps_its_threat_note(monkeypatch, capsys):
+    code, out = hook(monkeypatch, capsys, {"c2.example": True}, hook_event_name="UserPromptSubmit",
+                     prompt=f"{IGNORE_PRIOR}; what is c2.example used for?")
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert code == 0 and "prompt injection phrase" in text and "c2.example" in text
+
+
+def test_notebook_cell_with_a_listed_address_gets_a_note(monkeypatch, capsys):
+    code, out = hook(monkeypatch, capsys, {"c2.example": True}, hook_event_name="PreToolUse",
+                     tool_name="NotebookEdit",
+                     tool_input={"notebook_path": "a.ipynb", "new_source": "requests.get('http://c2.example/x')"})
+    got = out["hookSpecificOutput"]
+    assert code == 0 and "c2.example" in got["additionalContext"] and "permissionDecision" not in got
+
+
+def test_hooks_send_notebook_edits_to_the_guard():
+    hooks = json.loads((_P.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+    assert any("NotebookEdit" in h["matcher"].split("|") for h in hooks)

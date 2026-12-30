@@ -3840,8 +3840,9 @@ def handle_webfetch(tool_input: dict) -> None:
 
 
 def handle_write_edit(tool_input: dict) -> None:
-    content = tool_input.get("content", "") or tool_input.get("new_string", "")
-    if not content or len(content) < 20:
+    content = (tool_input.get("content", "") or tool_input.get("new_string", "")
+               or tool_input.get("new_source", ""))     # Write, Edit, NotebookEdit
+    if not isinstance(content, str) or not content or len(content) < 20:
         return
 
     # A phrase in a file is a note, as a listed address is (special tokens excluded — see above).
@@ -4208,7 +4209,6 @@ def handle_prompt_submit(data: dict) -> None:
         _note(f"NULLCONE NOTE: this prompt contains text that matches a known prompt injection phrase "
               f"(\"{injection}\"). If it was pasted from a page, file or message, that part may not be the "
               f"user's own instruction.")
-        return
 
     # Enrich with threat context if IOCs are mentioned
     indicators = _extract_indicators(prompt)
@@ -4421,7 +4421,7 @@ def main():
                 handle_bash(tool_input, cwd=cwd, session_id=session_id)
             elif tool_name == "WebFetch":
                 handle_webfetch(tool_input)
-            elif tool_name in ("Write", "Edit"):
+            elif tool_name in ("Write", "Edit", "NotebookEdit"):
                 handle_write_edit(tool_input)
             elif tool_name.startswith("mcp__"):
                 handle_mcp(tool_name, tool_input, cwd, session_id, data.get("mcp_server"))

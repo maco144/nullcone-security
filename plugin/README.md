@@ -26,7 +26,7 @@ When this copy is over two weeks old and auto-update is off, the plugin says so 
 | Load a pickle, a compiled Python file or a git folder | Scans it on your machine, without running it. Blocks it if it carries hidden code. |
 | Fetch a web page | Looks up the address. Blocks known threats. |
 | Call another MCP tool | Does the same checks on the addresses and commands passed to the tool. |
-| Write or edit a file | Tells Claude about known threats or prompt injection phrases in the text, and lets the write go ahead. |
+| Write or edit a file or notebook cell | Tells Claude about known threats or prompt injection phrases in the text, and lets the write go ahead. |
 | Read a prompt you typed | Tells Claude about known threats or prompt injection phrases in it. Never blocks. |
 
 A command that only mentions a listed address, such as searching a log for it, is allowed, and Claude gets a note. So is an address that only one unconfirmed source has listed.
