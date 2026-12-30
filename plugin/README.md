@@ -4,8 +4,9 @@ Nullcone checks what Claude is about to do against a free, public list of known 
 
 There is no account, no API key and nothing to install besides Python 3.9 or later. It works in Claude Code, and its hooks also load in Cowork.
 
-```
-/plugin install nullcone --marketplace maco144/nullcone-security
+```bash
+claude plugin marketplace add maco144/nullcone-security
+claude plugin install nullcone@nullcone
 ```
 
 ## Updates

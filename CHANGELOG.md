@@ -2,6 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
+- 0.1.35 (2026-12-29): The plugin guide gives the same two install steps as the top README, and every lookup and skill report sends this copy's version in its User-Agent.
 - 0.1.34 (2026-12-29): A prompt with an injection phrase also gets the threat-list note for a listed address in it; notebook cell edits are checked like file writes, and short written text is no longer skipped.
 - 0.1.33 (2026-12-29): The guard identifies the plugin's own MCP tools by their server and full name, and checks all other MCP tools; the update note follows Claude Code's reading of CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and stays silent when managed settings can't be listed.
 - 0.1.32 (2026-12-29): Once a week at most, also with several sessions open, the plugin tells you when it is old and it read that automatic updates are off (silent in `claude -p` runs, for a seed folder, or with `NULLCONE_UPDATE_NOTE=0`); an empty or cut-off public-suffixes.txt gives the same note as a missing one; the guides say how to turn updates on.

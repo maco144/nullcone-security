@@ -98,3 +98,19 @@ def test_the_guard_knows_this_versions_date():
     released = re.search(r'^_RELEASED = "(\d{4}-\d{2}-\d{2})"', read("plugin/scripts/nullcone-guard.py"), re.M)
     assert released and released.group(1) == LINE.match(top).group(4), \
         "set _RELEASED in plugin/scripts/nullcone-guard.py to the top CHANGELOG.md line's date"
+
+
+def install_steps(path):
+    """The lines of the first ```bash block in a README."""
+    m = re.search(r"^```bash\n(.*?)^```", read(path), re.M | re.S)
+    assert m, f"{path} has no ```bash install block"
+    return m.group(1).splitlines()
+
+
+def test_both_readmes_give_the_same_install_steps():
+    """The plugin guide once gave a different, one-line command that skipped adding the marketplace."""
+    steps = install_steps("README.md")
+    assert steps == ["claude plugin marketplace add maco144/nullcone-security",
+                     "claude plugin install nullcone@nullcone"]
+    assert install_steps("plugin/README.md") == steps
+    assert "/plugin install" not in read("README.md") + read("plugin/README.md")

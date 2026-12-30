@@ -45,7 +45,7 @@ def run(env, project, skill_name="evil", post_fails=False, cache=None):
 
     def urlopen(req, timeout=None):
         if getattr(req, "method", "GET") == "POST":
-            posts.append(json.loads(req.data))
+            posts.append({**json.loads(req.data), "_ua": req.get_header("User-agent")})
             if post_fails:
                 raise OSError("down")
             return Resp(b"{}")
@@ -90,7 +90,11 @@ def main():
     if code != 2 or len(posts) != 1:
         fails.append(f"opted in: want block + 1 POST, got {code}, {len(posts)}")
     else:
-        p = posts[0]
+        p = dict(posts[0])
+        with open(os.path.join(HERE, "..", "plugin", ".claude-plugin", "plugin.json")) as f:
+            version = json.load(f)["version"]
+        if p.pop("_ua") != f"nullcone-guard/{version}":
+            fails.append("the report's User-Agent must carry this copy's version from plugin.json")
         sent = json.dumps(p)
         if p["ioc_type"] != "hash_sha256" or p["value"] != digest:
             fails.append(f"value must be the skill file sha256: {p['value']}")

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import configparser
+import functools
 import glob
 import hashlib
 import itertools
@@ -176,7 +177,7 @@ def _query(param: str, value: str) -> Optional[dict]:
     try:
         url = f"{_API_URL}/v1/ioc?{param}={urllib.parse.quote(value, safe='')}"
         req = urllib.request.Request(url, method="GET")
-        req.add_header("User-Agent", "nullcone-claude-code-plugin/0.1")
+        req.add_header("User-Agent", _user_agent())
         with urllib.request.urlopen(req, timeout=3) as resp:
             row = json.loads(resp.read())
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, json.JSONDecodeError):
@@ -3618,7 +3619,7 @@ def _package_matches(hashes: list[str]) -> Optional[list[dict]]:
     import urllib.request
     req = urllib.request.Request(
         f"{_API_URL}/v1/packages/check", data=json.dumps({"hashes": hashes}).encode(), method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "nullcone-claude-code-plugin/0.1"})
+        headers={"Content-Type": "application/json", "User-Agent": _user_agent()})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             got = json.loads(resp.read()).get("matches")
@@ -4058,6 +4059,18 @@ def _read_json(path: str):
             os.close(fd)
 
 
+@functools.lru_cache(maxsize=None)
+def _version() -> str:
+    """This copy's version from plugin.json, read once per run; "" if it can't be read or isn't a plain version word."""
+    v = (_read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}).get("version")
+    return v if isinstance(v, str) and re.fullmatch(r"[\w.+-]{1,64}", v) else ""
+
+
+def _user_agent(name: str = "nullcone-claude-code-plugin") -> str:
+    """name/version, so the list's server sees which release asks."""
+    return f"{name}/{_version() or 'unknown'}"
+
+
 def _env_on(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -4172,8 +4185,7 @@ def _update_note(cwd: str = "") -> None:
     toggle = _env_on("FORCE_AUTOUPDATE_PLUGINS") or not (off or _env_set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
     if auto is not False and not (auto is True and not toggle):
         return
-    mine = _read_json(os.path.join(_PLUGIN_ROOT, ".claude-plugin", "plugin.json")) or {}
-    mine = str(mine.get("version", ""))
+    mine = _version()
     where = known.get("installLocation")
     listed = (_read_json(os.path.join(where, ".claude-plugin", "marketplace.json")) or {}) \
         if isinstance(where, str) and os.path.isabs(where) else {}
@@ -4372,7 +4384,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
     req = urllib.request.Request(
         f"{_API_URL}/v1/ioc", data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "X-Agent-Id": "nullcone-guard",
-                 "User-Agent": "nullcone-guard/0.1.6"},
+                 "User-Agent": _user_agent("nullcone-guard")},
     )
     try:
         with urllib.request.urlopen(req, timeout=3) as r:

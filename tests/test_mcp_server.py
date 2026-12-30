@@ -114,6 +114,15 @@ def test_versions_agree():
     plugin = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"]
     market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["version"]
     assert plugin == market == srv.VERSION
+    # the guard reads plugin.json, so its lookups and skill reports carry the same version
+    spec = importlib.util.spec_from_file_location("nullcone_guard_ua", PLUGIN / "scripts" / "nullcone-guard.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert guard._user_agent() == f"nullcone-claude-code-plugin/{plugin}"
+    assert guard._user_agent("nullcone-guard") == f"nullcone-guard/{plugin}"
+    source = (PLUGIN / "scripts" / "nullcone-guard.py").read_text()
+    sent = re.findall(r'"User-Agent"[,:]\s*([^)}]+)', source)
+    assert len(sent) == 3 and all(x.startswith("_user_agent(") for x in sent), sent
 
 
 def test_plugin_folder_stands_alone():
