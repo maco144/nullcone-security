@@ -4035,7 +4035,7 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
 # On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out. Everything here is read on this machine,
 # from the files that docs page names; nothing is sent anywhere. When a fact can't be read, no note.
 
-_RELEASED = "2026-12-29"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
+_RELEASED = "2026-12-31"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
 _OLD_DAYS = 14                    # an install this old may have missed releases
 _NOTE_EVERY_DAYS = 7
 _READ_MAX = 5 * 1024 * 1024
