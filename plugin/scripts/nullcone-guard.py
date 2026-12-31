@@ -932,6 +932,17 @@ def _present(values, text: str) -> set:
     return {v for v in values if v.lower() in low}
 
 
+# Asking Nullcone about an address contacts Nullcone, not the address. Until 0.1.36 the REST example on
+# nullcone.ai was blocked by this plugin. Whole words only, and nothing a shell or curl would expand or
+# read as another host: no quotes, spaces, backslash, $, {}, [] or @.
+_LOOKUP_URL_RE = _LazyRe(r"https://nullcone\.ai/api/v1/ioc\?(?:value|hash)=[A-Za-z0-9._:/%~+-]+")
+_LOOKUP_CLIENTS = frozenset({"curl", "wget"})
+
+
+def _is_lookup(word: str) -> bool:
+    return bool(_LOOKUP_URL_RE.fullmatch(word))
+
+
 def _reaching_values(command: str, values, _depth: int = 0) -> set:
     """Subset of `values` sitting where the command would actually reach them."""
     values = set(values)
@@ -978,6 +989,9 @@ def _reaching_values(command: str, values, _depth: int = 0) -> set:
             else:
                 reaching |= present
             continue
+
+        if head in _LOOKUP_CLIENTS:               # the rest of the command still counts: -x <ioc>, a second URL
+            present = _present(present, " ".join(w for w in segment.split() if not _is_lookup(w.strip(_QUOTES))))
 
         if head not in _INERT_COMMANDS:
             reaching |= present
@@ -3830,7 +3844,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
 
 def handle_webfetch(tool_input: dict) -> None:
     url = tool_input.get("url", "")
-    if not url:
+    if not url or _is_lookup(url):
         return
     indicators = _extract_indicators(url)
     hits = _check_all(indicators) + _check_hosted(_hosted_links(url))
@@ -4021,7 +4035,7 @@ def handle_mcp(tool_name: str, tool_input: dict, cwd: str = "", session_id: str 
 # On 2026-12-29 a machine still had 0.1.25 with 0.1.31 out. Everything here is read on this machine,
 # from the files that docs page names; nothing is sent anywhere. When a fact can't be read, no note.
 
-_RELEASED = "2026-12-29"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
+_RELEASED = "2026-12-31"          # this version's date in CHANGELOG.md (tests/test_release.py checks it)
 _OLD_DAYS = 14                    # an install this old may have missed releases
 _NOTE_EVERY_DAYS = 7
 _READ_MAX = 5 * 1024 * 1024
