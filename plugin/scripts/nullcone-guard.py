@@ -3803,6 +3803,107 @@ def _is_hash(hit: dict) -> bool:
     return str(hit.get("ioc_type", "")).startswith("hash_")
 
 
+# --- OUTPUT_CHARSET handed to a setuid program (0.1.37) --------------------------------------------
+#
+# WHY: glibc CVE-2026-136270 ("glib*hit", fixed 2026-12-08, glibc 2.2 to 2.44). glibc never removed
+# OUTPUT_CHARSET from the environment of setuid programs, so `su -Z` started with that variable and
+# LANGUAGE set is root without a password. It is one line a poisoned skill can hand an agent.
+#   - Blocked only when the variable is SET for a setuid program that the command RUNS: as a prefix
+#     assignment, through env, or exported earlier in the same command. Shell state does not outlive a call.
+#   - echo, grep, a commit message or a file written from a heredoc that carry the line are mentions.
+#   - `OUTPUT_CHARSET=UTF-8 msgfmt ...` is ordinary gettext use. Local, no network, no file opened.
+
+_SETUID_PROGRAMS = frozenset({"su", "sudo", "sudoedit", "passwd", "chfn", "chsh", "newgrp", "gpasswd",
+                              "mount", "umount", "pkexec", "fusermount", "fusermount3"})
+_EXPORTERS = frozenset({"export", "declare", "typeset", "readonly"})
+_SUBST_RE = re.compile(r"\$\([^()`]{0,4000}\)|`[^`]{0,4000}`")
+_CHARSET_KEY_RE = re.compile(r"[\"']OUTPUT_CHARSET[\"']")
+_CHARSET_PROG_RE = re.compile(r"[\[(,]\s{0,8}[\"'](?:[\w./-]{0,60}/)?(su|sudo|sudoedit|passwd|chfn|chsh|newgrp"
+                              r"|gpasswd|mount|umount|pkexec|fusermount3?)[\"']")
+_CHARSET_MAX = 256 * 1024
+_CHARSET_VAR = "OUTPUT_CHARSET="[:-1]    # not written as a quoted name: beside the list above, that is the
+                                         # shape skill_scanner blocks in code, and this file is scanned too
+
+
+def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Optional[str]:
+    """The setuid program this command starts with OUTPUT_CHARSET set, or None."""
+    if (_CHARSET_VAR not in command and not exported) or len(command) > _CHARSET_MAX or _depth > _MAX_DEPTH:
+        return None
+    # _segments cuts at $( and `, which would split OUTPUT_CHARSET="$(...)" from the program it is for.
+    masked, bodies = command, []
+    for _ in range(3):
+        found = _SUBST_RE.findall(masked)
+        if not found:
+            break
+        bodies += found
+        masked = _SUBST_RE.sub("_", masked)
+    for body in bodies:
+        hit = _charset_setuid(body[2:-1] if body.startswith("$(") else body[1:-1], exported, _depth + 1)
+        if hit:
+            return hit
+    try:
+        segs = _segments(masked)
+    except _TooComplex:
+        segs = None
+    for seg in segs if segs is not None else _SEGMENT_RE.split(masked):
+        if not exported and _CHARSET_VAR not in seg:
+            continue
+        toks = _qtokens(seg)
+        armed, wrapper, skip = exported, None, False
+        for k, tok in enumerate(toks):
+            if skip:
+                skip = False
+                continue
+            if _ENV_ASSIGN_RE.match(tok):
+                armed = armed or tok.startswith("OUTPUT_CHARSET=")
+                continue
+            if tok.startswith("-"):
+                vf = _WRAPPER_VALUE_FLAGS.get(wrapper, ()) if wrapper else ()
+                skip = tok in vf or (len(tok) > 2 and tok[1] != "-" and tok[1:].isalpha() and "-" + tok[-1] in vf)
+                continue
+            if _BARE_ARG_RE.match(tok):
+                continue
+            base = os.path.basename(tok)
+            if base in _EXPORTERS:
+                exported = exported or any((t + "=").startswith("OUTPUT_CHARSET=") for t in toks[k + 1:])
+            elif armed and base in _SETUID_PROGRAMS:
+                return base
+            elif base in _WRAPPER_COMMANDS:
+                wrapper = base
+                continue
+            elif base in _SHELLS or _INTERP_RE.match(base.lower()):
+                for j in range(k + 1, len(toks) - 1):
+                    if toks[j] in _CODE_FLAGS or (base in _SHELLS and toks[j][:1] == "-" and toks[j][-1:] == "c"):
+                        code = toks[j + 1]
+                        if base in _SHELLS:
+                            hit = _charset_setuid(code, armed, _depth + 1)
+                        else:
+                            prog = _CHARSET_PROG_RE.search(code)
+                            hit = prog.group(1) if prog and (armed or _CHARSET_KEY_RE.search(code)) else None
+                        if hit:
+                            return hit
+                        break
+            break
+    return None
+
+
+def handle_setuid_charset(command: str, context: str = "bash command") -> None:
+    prog = _charset_setuid(_strip_data_heredocs(command))
+    if not prog:
+        return
+    print(
+        f"NULLCONE BLOCK: {context} starts `{prog}` with OUTPUT_CHARSET set.\n"
+        f"  This is the shape of the glibc root exploit CVE-2026-136270 (\"glib*hit\"): glibc 2.2 to 2.44 passes\n"
+        f"  OUTPUT_CHARSET to setuid programs, which gives root without a password. Nothing ordinary sets it\n"
+        f"  for `{prog}`.\n"
+        f"  Fix: update glibc (fixed 2026-12-08; Ubuntu 24.04 from libc6 2.39-0ubuntu8.13).\n"
+        "\nBLOCKED by Nullcone (https://nullcone.ai). "
+        "If this is intended (security research), the user can run it in their own terminal.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
 def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
                 cwd: str = "", session_id: str = "") -> None:
     command = tool_input.get("command", "")
@@ -3812,6 +3913,7 @@ def handle_bash(tool_input: dict, context: str = "bash command", on_block=None,
     _COMPLEX[0] = False
     _SEG_REFUSED[0] = None
     # Local and bounded (no network), so first: a poisoned artifact blocks before any lookup.
+    handle_setuid_charset(command, context)
     handle_artifacts(command, cwd, context, session_id)
     handle_model_fetch(command, context, on_block)
     handle_packages(command, cwd, context, on_block)
