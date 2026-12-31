@@ -2,6 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
+- 0.1.37 (2026-12-31): A command that starts su, sudo, passwd, chfn, umount, pkexec or a similar program with OUTPUT_CHARSET set is blocked: it is the glibc root exploit CVE-2026-136270. Printing or searching for such a line, and ordinary gettext use, stay allowed.
 - 0.1.36 (2026-12-31): Asking nullcone.ai about a listed address with curl, wget or a web fetch is no longer blocked; the same address anywhere else in the command still is.
 - 0.1.35 (2026-12-29): The plugin guide gives the same two install steps as the top README, and every lookup and skill report sends this copy's version in its User-Agent.
 - 0.1.34 (2026-12-29): A prompt with an injection phrase also gets the threat-list note for a listed address in it; notebook cell edits are checked like file writes, and short written text is no longer skipped.
