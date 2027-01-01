@@ -4557,8 +4557,12 @@ _ARCHIVE_PASSWORD = _LazyRe(
     r"|(?:\(|\b(?:extract|unzip|unpack|unrar|archive)\b[^\n]{0,80}?)\bpass(?:word)?\b"
     r"[*_ \t]{0,6}[:\uff1a]?[*_ \t]{0,6}[`'\"][\w!@#-]{1,40}[`'\"])", re.I)
 _ARCHIVE_FILE = _LazyRe(r"\.(?:zip|rar|7z)\b", re.I)
-# the program in the archive: by extension, or "run the openclaw-core file"
-_PROGRAM_FILE = _LazyRe(r"\.(?:exe|scr|msi)\b|\brun\b[^\n.]{0,60}\b(?:file|installer|executable|binary)\b", re.I)
+# the program in the archive: by extension, or on the password's own line "... and run openclaw-core file"
+_PROGRAM_FILE = _LazyRe(
+    r"\.(?:exe|scr|msi)\b"
+    r"|\bpass(?:word|code)?\b[^\n]{0,80}\brun\b[^\n.]{0,60}\b(?:file|installer|executable|binary)\b", re.I)
+# and a link to get it from: a scanner's table of patterns names the three parts and links nothing
+_ANY_LINK = _LazyRe(r"https?://", re.I)
 # An encoded command handed to a shell: a base64 blob echoed into the decoder and on into sh. Quoting the
 # pattern is not this: it takes a real blob, and the blob has to decode to something that fetches or starts a program.
 _ENCODED_COMMAND = _LazyRe(
@@ -4604,7 +4608,8 @@ def _reader_fetch(text: str) -> Optional[tuple[str, int, str]]:
         what, span = "a command that is encoded to hide that it downloads a program", _hidden_fetch(text)
     if not span:
         span = _near(_ARCHIVE_PASSWORD, _ARCHIVE_FILE, text, 600)     # the first pair only: still one pass
-        if not span or not _PROGRAM_FILE.search(text, max(0, span[0] - 1800), span[1] + 1800):
+        lo, hi = (max(0, span[0] - 1800), span[1] + 1800) if span else (0, 0)
+        if not span or not _PROGRAM_FILE.search(text, lo, hi) or not _ANY_LINK.search(text, lo, hi):
             return None
         what = "an archive with its password and a program to run from it"
     passage = " ".join("".join(c if c.isprintable() else " " for c in text[span[0]:span[1]]).split())
