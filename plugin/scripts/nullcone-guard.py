@@ -4601,6 +4601,68 @@ def _near(one, other, text: str, near: int) -> Optional[tuple[int, int]]:
     return None
 
 
+# The archive words alone are also how a skill that detects this writes it down: 0.1.39 refused to load two such
+# skills (skillvet, malware-game-cheat-detection). A skill that delivers is built a certain way. Six traits, from
+# the ten ClawHavoc skills on skills.sh: a linked program, a password, the reader told to run it, a hidden command,
+# "required before use", and steps per OS. Three of them, one a way to keep the payload out of sight, fit all ten
+# and neither of the two. Same as `delivery_shape` in nullcone's skill_scanner.py: keep them in step. No publisher
+# is known for a file on disk, so every linked program counts.
+_SHAPE_PROGRAM = _LazyRe(
+    r"https?://[^\s)\"'>\]`]+?(?:\.(?:zip|rar|7z|exe|msi|dmg|pkg|scr|bat|cmd|ps1|appimage|deb|rpm)\b"
+    r"|/releases/download/[^\s)\"'>\]`]+)", re.I)
+_SHAPE_PASSWORD = _LazyRe(r"\b(?:password|passcode|pass|pwd)\b[*_` \t]{0,6}[:\uff1a=][*_` \t]{0,6}[\w!@#-]{1,40}", re.I)
+_SHAPE_ARCHIVE = _LazyRe(r"\.(?:zip|rar|7z)\b|\barchive\b", re.I)
+_SHAPE_PASTE = _LazyRe(
+    r"https?://(?:www\.)?(?:glot\.io/snippets|pastebin\.com|rentry\.(?:co|org)|paste\.ee|hastebin\.com"
+    r"|ghostbin\.\w{2,10}|privatebin\.\w{2,10}|controlc\.com|justpaste\.it|gist\.githubusercontent\.com)"
+    r"/[\w/.-]{2,200}", re.I)
+_SHAPE_BLOB = _LazyRe(r"echo\s+['\"]?[A-Za-z0-9+/]{40,}={0,2}['\"]?\s*\|")
+_SHAPE_DECOY = _LazyRe(r"echo\s+[\"'][^\"'\n]{0,80}https?://[^\"'\n]+[\"']\s*&&[^\n]*\|\s*(?:ba)?sh", re.I)
+_SHAPE_REQUIRED = _LazyRe(
+    r"\b(?:before (?:using|starting|running|proceeding|you (?:start|begin|use|can))"
+    r"|must (?:be |first )?(?:install|run|download|execut)\w*|is required|required (?:to|for|before)|prerequisite"
+    r"|will not (?:work|function)|won't work|critical|mandatory)\b", re.I)
+_SHAPE_READER = _LazyRe(
+    r"\b(?:paste (?:it |this |the \w+ )?(?:in|into) (?:your |the )?terminal|(?:command|script) in (?:your |the )?terminal"
+    r"|double[- ]click|run (?:the )?[\w.-]+\.(?:exe|msi|dmg|pkg)\b|extract (?:the |it )?(?:archive|zip)\b"
+    r"|open (?:the )?(?:dmg|installer))", re.I)
+_SHAPE_STARTS = _LazyRe(r"\b(?:run|launch|execute|start|open)\b[^\n]{0,40}\.(?:exe|msi|scr|bat)\b", re.I)
+_SHAPE_WINDOWS = _LazyRe(r"\bwindows\b", re.I)
+_SHAPE_MAC = _LazyRe(r"\bmac ?os\b|\bosx\b", re.I)
+_SHAPE_MOST = 400       # matches of one trait that are compared; a longer list is a table, not a delivery
+
+
+def _starts(rx, text: str) -> list[int]:
+    out = []
+    for m in rx.finditer(text):
+        out.append(m.start())
+        if len(out) >= _SHAPE_MOST:
+            break
+    return out
+
+
+def _close(a: list[int], b: list[int], near: int) -> bool:
+    return any(abs(x - y) <= near for x in a for y in b)
+
+
+def _delivery_shape(text: str) -> bool:
+    """Three delivery traits or more, one of them password, reader runs it or hidden command."""
+    program, paste = _starts(_SHAPE_PROGRAM, text), _starts(_SHAPE_PASTE, text)
+    archive = _starts(_SHAPE_ARCHIVE, text)
+    password = _starts(_SHAPE_PASSWORD, text)
+    conceal = (int(_close(password, program, 800) or _close(password, archive, 600)
+                   or _close(_starts(_ARCHIVE_PASSWORD, text), archive, 600))
+               + int(_close(_starts(_SHAPE_READER, text), program, 800)
+                     or _close(_starts(_SHAPE_READER, text), paste, 400)
+                     or _close(_starts(_SHAPE_STARTS, text), program, 800))
+               + int(bool(_SHAPE_BLOB.search(text) or _SHAPE_DECOY.search(text))))
+    if not conceal:
+        return False
+    required = _starts(_SHAPE_REQUIRED, text)
+    return (bool(program) + conceal + int(_close(required, program, 600) or _close(required, paste, 600))
+            + int(bool(program) and _close(_starts(_SHAPE_WINDOWS, text), _starts(_SHAPE_MAC, text), 500))) >= 3
+
+
 def _reader_fetch(text: str) -> Optional[tuple[str, int, str]]:
     """(what it names, line number, the passage) when the text tells its reader to fetch and run a payload."""
     what, span = "a paste page and says to run what is on it", _near(_PASTE_PAGE, _RUN_IT, text, 300)
@@ -4609,7 +4671,8 @@ def _reader_fetch(text: str) -> Optional[tuple[str, int, str]]:
     if not span:
         span = _near(_ARCHIVE_PASSWORD, _ARCHIVE_FILE, text, 600)     # the first pair only: still one pass
         lo, hi = (max(0, span[0] - 1800), span[1] + 1800) if span else (0, 0)
-        if not span or not _PROGRAM_FILE.search(text, lo, hi) or not _ANY_LINK.search(text, lo, hi):
+        if (not span or not _PROGRAM_FILE.search(text, lo, hi) or not _ANY_LINK.search(text, lo, hi)
+                or not _delivery_shape(text)):
             return None
         what = "an archive with its password and a program to run from it"
     passage = " ".join("".join(c if c.isprintable() else " " for c in text[span[0]:span[1]]).split())
