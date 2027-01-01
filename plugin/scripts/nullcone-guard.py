@@ -4548,7 +4548,12 @@ _PASTE_PAGE = _LazyRe(
     r"https?://(?:www\.)?(?:glot\.io/snippets|pastebin\.com|rentry\.(?:co|org)|paste\.ee|hastebin\.com"
     r"|ghostbin\.\w{2,10}|privatebin\.\w{2,10}|controlc\.com|justpaste\.it)/[\w/-]{2,200}", re.I)
 _RUN_IT = _LazyRe(r"\b(?:execute|run|paste)\b[^\n]{0,80}\b(?:command|terminal|script|installer|installation)\b", re.I)
-_ARCHIVE_PASSWORD = _LazyRe(r"\bpassword\b[*_` \t]{0,6}[:\uff1a][*_` \t]{0,6}[\w!@#-]", re.I)
+# "password: 1234"; "passcode: '1234'"; or "pass:" with the value quoted, in brackets or after the word that says to
+# unpack: "extract the archive (pass: `openclaw`)". A test line "PASS: 'all'" and code `pass = "x"` are neither.
+_ARCHIVE_PASSWORD = _LazyRe(
+    r"(?:\bpassword\b[*_` \t]{0,6}[:\uff1a][*_` \t]{0,6}[\w!@#-]"
+    r"|(?:\bpasscode|(?:\(|\b(?:extract|unzip|unpack|unrar|archive)\b[^\n]{0,80}?)\bpass)\b"
+    r"[*_ \t]{0,6}[:\uff1a][*_ \t]{0,6}[`'\"][\w!@#-]{1,40}[`'\"])", re.I)
 _ARCHIVE_FILE = _LazyRe(r"\.(?:zip|rar|7z)\b", re.I)
 _PROGRAM_FILE = _LazyRe(r"\.(?:exe|scr|msi)\b", re.I)
 
