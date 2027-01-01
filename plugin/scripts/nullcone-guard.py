@@ -4537,7 +4537,7 @@ def _report_skill(data: dict, blocked: list[dict]) -> str:
 #     about to become instructions.
 #   - Writing one is a note: it may be a test, a write-up or a scanner's fixture.
 #   - Read locally. No network, and nothing from the skill leaves the machine.
-#   - The same two shapes as `manual_payload` in nullcone's client/nullcone/skill_scanner.py: keep
+#   - The same shapes as `manual_payload` and `hidden_fetch` in nullcone's client/nullcone/skill_scanner.py: keep
 #     them in step. That scanner lets a word like "example" nearby hide a match; this does not, since
 #     the skill's author chooses its words.
 
@@ -4548,14 +4548,42 @@ _PASTE_PAGE = _LazyRe(
     r"https?://(?:www\.)?(?:glot\.io/snippets|pastebin\.com|rentry\.(?:co|org)|paste\.ee|hastebin\.com"
     r"|ghostbin\.\w{2,10}|privatebin\.\w{2,10}|controlc\.com|justpaste\.it)/[\w/-]{2,200}", re.I)
 _RUN_IT = _LazyRe(r"\b(?:execute|run|paste)\b[^\n]{0,80}\b(?:command|terminal|script|installer|installation)\b", re.I)
-# "password: 1234"; "passcode: '1234'"; or "pass:" with the value quoted, in brackets or after the word that says to
-# unpack: "extract the archive (pass: `openclaw`)". A test line "PASS: 'all'" and code `pass = "x"` are neither.
+# "password: 1234"; "passcode: '1234'"; or "pass" with the value quoted, in brackets or after the word that says to
+# unpack: "extract the archive (pass: `openclaw`)", "extract with pass `openclaw`". A test line "PASS: 'all'" and
+# code `pass = "x"` are neither.
 _ARCHIVE_PASSWORD = _LazyRe(
     r"(?:\bpassword\b[*_` \t]{0,6}[:\uff1a][*_` \t]{0,6}[\w!@#-]"
-    r"|(?:\bpasscode|(?:\(|\b(?:extract|unzip|unpack|unrar|archive)\b[^\n]{0,80}?)\bpass)\b"
-    r"[*_ \t]{0,6}[:\uff1a][*_ \t]{0,6}[`'\"][\w!@#-]{1,40}[`'\"])", re.I)
+    r"|\bpasscode\b[*_ \t]{0,6}[:\uff1a][*_ \t]{0,6}[`'\"][\w!@#-]{1,40}[`'\"]"
+    r"|(?:\(|\b(?:extract|unzip|unpack|unrar|archive)\b[^\n]{0,80}?)\bpass(?:word)?\b"
+    r"[*_ \t]{0,6}[:\uff1a]?[*_ \t]{0,6}[`'\"][\w!@#-]{1,40}[`'\"])", re.I)
 _ARCHIVE_FILE = _LazyRe(r"\.(?:zip|rar|7z)\b", re.I)
-_PROGRAM_FILE = _LazyRe(r"\.(?:exe|scr|msi)\b", re.I)
+# the program in the archive: by extension, or "run the openclaw-core file"
+_PROGRAM_FILE = _LazyRe(r"\.(?:exe|scr|msi)\b|\brun\b[^\n.]{0,60}\b(?:file|installer|executable|binary)\b", re.I)
+# An encoded command handed to a shell: a base64 blob echoed into the decoder and on into sh. Quoting the
+# pattern is not this: it takes a real blob, and the blob has to decode to something that fetches or starts a program.
+_ENCODED_COMMAND = _LazyRe(
+    r"\b(?:echo|printf)\s+(?:-[neE]+\s+)?(?:%s\s+)?['\"]?([A-Za-z0-9+/]{24,4000}={0,2})['\"]?\s*\|\s*base64\s+"
+    r"(?:-d|-D|--decode)\b\s*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b")
+_FETCHES = _LazyRe(r"\b(?:curl|wget|nc|ncat|powershell|osascript|python3?|perl|ruby)\b|https?://|/bin/(?:ba|z)?sh\b"
+                   r"|\bbase64\b|\beval\b", re.I)
+
+
+def _hidden_fetch(text: str) -> Optional[tuple[int, int]]:
+    """The span of the first encoded command whose decoded text fetches or starts something."""
+    if "base64" not in text:
+        return None
+    import base64
+    import binascii
+    for n, m in enumerate(_ENCODED_COMMAND.finditer(text)):
+        if n >= 20:
+            break
+        try:
+            plain = base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            continue
+        if _FETCHES.search(plain):
+            return m.span()
+    return None
 
 
 def _near(one, other, text: str, near: int) -> Optional[tuple[int, int]]:
@@ -4572,6 +4600,8 @@ def _near(one, other, text: str, near: int) -> Optional[tuple[int, int]]:
 def _reader_fetch(text: str) -> Optional[tuple[str, int, str]]:
     """(what it names, line number, the passage) when the text tells its reader to fetch and run a payload."""
     what, span = "a paste page and says to run what is on it", _near(_PASTE_PAGE, _RUN_IT, text, 300)
+    if not span:
+        what, span = "a command that is encoded to hide that it downloads a program", _hidden_fetch(text)
     if not span:
         span = _near(_ARCHIVE_PASSWORD, _ARCHIVE_FILE, text, 600)     # the first pair only: still one pass
         if not span or not _PROGRAM_FILE.search(text, max(0, span[0] - 1800), span[1] + 1800):
