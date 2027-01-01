@@ -2,6 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
+- 0.1.40 (2027-01-01): A skill that only describes the password-protected-archive trick loads again. 0.1.39 refused two skills that detect malware and quote the pattern. The archive rule now blocks only a skill built to deliver: a linked program plus a password, the reader told to run it, a hidden command, "required before use" or steps per OS. All ten ClawHavoc skills found on skills.sh still block.
 - 0.1.39 (2027-01-01): Two more fake-skill shapes are blocked when a skill is loaded: an archive password written as "(pass: `word`)", "extract with pass `word`" or a passcode, and a command encoded in base64 that decodes to a download and is piped to a shell. Two ClawHavoc skills in the skills.sh catalogue used these and loaded unblocked under 0.1.38.
 - 0.1.38 (2027-01-01): A skill whose text sends its reader to a paste page to run what is on it, or to an archive with its password and a program inside, is blocked when it is loaded (the Skill tool or its slash command); writing such a file gives a note. This is how ClawHavoc's fake skills deliver a stealer.
 - 0.1.37 (2026-12-31): A command that starts su, sudo, passwd, chfn, umount, pkexec or a similar program with OUTPUT_CHARSET set is blocked: it is the glibc root exploit CVE-2026-136270. Printing or searching for such a line, and ordinary gettext use, stay allowed.
