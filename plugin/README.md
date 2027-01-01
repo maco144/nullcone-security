@@ -25,9 +25,10 @@ When this copy is over two weeks old and auto-update is off, the plugin says so 
 | Run a shell command, or a skill runs one while loading | Looks up the addresses, links and AI models the command would contact. Blocks known threats. |
 | Install npm or Python packages | Checks every package named, and everything in the project's lockfile. Blocks known malware. |
 | Load a pickle, a compiled Python file or a git folder | Scans it on your machine, without running it. Blocks it if it carries hidden code. |
+| Load a skill or slash command | Reads its text on your machine. Blocks it if it sends the reader to a paste page to run what is there, or to an archive with its password and a program inside. |
 | Fetch a web page | Looks up the address. Blocks known threats. |
 | Call another MCP tool | Does the same checks on the addresses and commands passed to the tool. |
-| Write or edit a file or notebook cell | Tells Claude about known threats or prompt injection phrases in the text, and lets the write go ahead. |
+| Write or edit a file or notebook cell | Tells Claude about known threats, prompt injection phrases or a skill that sends its reader for a payload, and lets the write go ahead. |
 | Read a prompt you typed | Tells Claude about known threats or prompt injection phrases in it. Never blocks. |
 
 A command that only mentions a listed address, such as searching a log for it, is allowed, and Claude gets a note. So is an address that only one unconfirmed source has listed.
@@ -72,6 +73,7 @@ File scans happen on your machine. The plugin keeps a small file in your tempora
 - Some package sources: packages installed from a URL or git, dependencies a `setup.py` works out while it runs (it is read, never run), and bun's old binary `bun.lockb`. The lockfiles of npm, pnpm, yarn, bun, uv, poetry, pdm and pipenv are read. Without a lockfile, only the packages `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg` or the `Pipfile` name are checked, not the ones those bring in.
 - Addresses a script builds or contacts while it runs. The plugin reads the command, and not everything the command goes on to do.
 - Some other spellings of a listed address. Addresses written as one number, in hex or octal, with zero parts left out (`45.7` for `45.0.0.7`) or zero-padded (`45.0.0.07`), with quotes or a backslash inside, or under a listed domain are caught, as are links that differ only in letter case, one or doubled slashes, `.` or `..` in the path, the default port, a dot after the name, an empty `?`, `%xx` or a `#` part. Not caught: IPv6 forms of an address, a short form after `@` (`root@45.7`), names put together from variables, `$(…)`, braces, `$'…'` quoting or a line break after a backslash, quotes inside a link's path, and a listed link on another name under its domain. Past 50 quoted or escaped names in one command, the rest are not checked and Claude is told. A listed domain blocks every name under it, except a shared host where anyone can have a name (`github.io`, `pages.dev`, `co.uk` and the others above): listed, it blocks only itself, and a listed site on it still blocks the names under that site.
+- Other wording in a skill that talks its reader into fetching something. Only the two forms above are read for, and only in the skill's main file, not the files beside it or a skill Claude opens as an ordinary file.
 - Files a script loads by itself, such as `python train.py` calling `torch.load`.
 - Very large commands and files. The plugin says which ones it did not check.
 - Anything while `nullcone.ai` cannot be reached. Lookups then let commands through, so an outage never stops your work. For a package install, Claude is told it was not checked. File scans still run.

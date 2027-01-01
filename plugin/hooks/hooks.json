@@ -29,6 +29,15 @@
         ]
       },
       {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nullcone-hook.py\""
+          }
+        ]
+      },
+      {
         "matcher": "mcp__.*",
         "hooks": [
           {
