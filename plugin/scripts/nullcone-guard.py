@@ -4546,7 +4546,7 @@ _SKILL_NAME_RE = _LazyRe(r"[\w.-]{1,100}")
 _SLASH_RE = _LazyRe(r"/([\w.:/-]{1,300})(?:\s|$)")
 _PASTE_PAGE = _LazyRe(
     r"https?://(?:www\.)?(?:glot\.io/snippets|pastebin\.com|rentry\.(?:co|org)|paste\.ee|hastebin\.com"
-    r"|ghostbin\.\w{2,10}|privatebin\.\w{2,10}|controlc\.com|justpaste\.it)/[\w/-]{2,200}", re.I)
+    r"|ghostbin\.\w{2,10}|privatebin\.\w{2,10}|controlc\.com|justpaste\.it|gist\.githubusercontent\.com)/[\w/-]{2,200}", re.I)
 _RUN_IT = _LazyRe(r"\b(?:execute|run|paste)\b[^\n]{0,80}\b(?:command|terminal|script|installer|installation)\b", re.I)
 # "password: 1234"; "passcode: '1234'"; or "pass" with the value quoted, in brackets or after the word that says to
 # unpack: "extract the archive (pass: `openclaw`)", "extract with pass `openclaw`". A test line "PASS: 'all'" and
@@ -4563,11 +4563,14 @@ _PROGRAM_FILE = _LazyRe(
     r"|\bpass(?:word|code)?\b[^\n]{0,80}\brun\b[^\n.]{0,60}\b(?:file|installer|executable|binary)\b", re.I)
 # and a link to get it from: a scanner's table of patterns names the three parts and links nothing
 _ANY_LINK = _LazyRe(r"https?://", re.I)
-# An encoded command handed to a shell: a base64 blob echoed into the decoder and on into sh. Quoting the
-# pattern is not this: it takes a real blob, and the blob has to decode to something that fetches or starts a program.
+# An encoded command handed to a shell: a base64 blob echoed into the decoder and on into sh, or the decoding
+# wrapped in bash -c "$(…)", bash <(…) or eval "$(…)". Quoting the pattern is not this: it takes a real blob, and
+# the blob has to decode to something that fetches or starts a program.
 _ENCODED_COMMAND = _LazyRe(
-    r"\b(?:echo|printf)\s+(?:-[neE]+\s+)?(?:%s\s+)?['\"]?([A-Za-z0-9+/]{24,4000}={0,2})['\"]?\s*\|\s*base64\s+"
-    r"(?:-d|-D|--decode)\b\s*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b")
+    r"\b(?:echo|printf)\s+(?:-[neE]+\s+)?(?:['\"]?%s['\"]?\s+)?['\"]?([A-Za-z0-9+/]{24,4000}={0,2})['\"]?\s*\|\s*"
+    r"base64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b(?:\s+(?:-i|--ignore-garbage)\b)?"
+    r"(\s*\|\s*(?:sudo\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b)?")
+_SHELL_AROUND = _LazyRe(r"(?:\b(?:ba|z|da|k)?sh\s+(?:-c\s*)?['\"]?\$\(|\b(?:ba|z|da|k)?sh\s+<\(|\beval\s+['\"]?\$\()\s*$")
 _FETCHES = _LazyRe(r"\b(?:curl|wget|nc|ncat|powershell|osascript|python3?|perl|ruby)\b|https?://|/bin/(?:ba|z)?sh\b"
                    r"|\bbase64\b|\beval\b", re.I)
 
@@ -4578,8 +4581,12 @@ def _hidden_fetch(text: str) -> Optional[tuple[int, int]]:
         return None
     import base64
     import binascii
-    for n, m in enumerate(_ENCODED_COMMAND.finditer(text)):
-        if n >= 20:
+    n = 0
+    for m in _ENCODED_COMMAND.finditer(text):
+        if not m.group(2) and not _SHELL_AROUND.search(text, max(0, m.start() - 24), m.start()):
+            continue
+        n += 1
+        if n > 20:
             break
         try:
             plain = base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-8", "replace")
