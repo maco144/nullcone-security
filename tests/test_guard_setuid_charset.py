@@ -36,6 +36,11 @@ def blocked(command, capsys):
     "echo start; x=$(OUTPUT_CHARSET=y su -Z 2>&1)",
     """python3 -c 'import os,subprocess; subprocess.run(["su","-Z"], env={"OUTPUT_CHARSET": os.environ["P"], "LANGUAGE": "de"})'""",
     "OUTPUT_CHARSET=x python3 -c 'import subprocess; subprocess.run([\"su\", \"-Z\"])'",
+    "set -a; OUTPUT_CHARSET=x; sudo id",                                      # allexport
+    "set -eo allexport\nOUTPUT_CHARSET=x LANGUAGE=de\nsu -Z",
+    "env -S 'OUTPUT_CHARSET=x sudo id'",                                      # env splits the string
+    "env -S'OUTPUT_CHARSET=x LANGUAGE=de su -Z'",
+    "env --split-string='OUTPUT_CHARSET=x sudo id'",
 ])
 def test_setuid_with_charset_blocks(command, capsys):
     assert blocked(command, capsys)
@@ -54,6 +59,11 @@ def test_setuid_with_charset_blocks(command, capsys):
     "OUTPUT_CHARSET=UTF-8 gettext app hello | sudo tee /etc/motd",
     "unset OUTPUT_CHARSET; echo $OUTPUT_CHARSET",
     "python3 -c 'print(\"OUTPUT_CHARSET\")'",
+    "OUTPUT_CHARSET=x; sudo id",                                              # set, never exported
+    "set -a; set +a; OUTPUT_CHARSET=x; sudo id",
+    "set -a; OUTPUT_CHARSET=UTF-8; msgfmt -o app.mo app.po",
+    "env -S 'OUTPUT_CHARSET=UTF-8 msgfmt -o app.mo app.po'",
+    "env -S 'LANGUAGE=de sudo id'",
 ])
 def test_ordinary_use_and_mentions_pass(command, capsys):
     assert not blocked(command, capsys)

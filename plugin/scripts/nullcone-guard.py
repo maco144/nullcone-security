@@ -3809,7 +3809,7 @@ def _is_hash(hit: dict) -> bool:
 # OUTPUT_CHARSET from the environment of setuid programs, so `su -Z` started with that variable and
 # LANGUAGE set is root without a password. It is one line a poisoned skill can hand an agent.
 #   - Blocked only when the variable is SET for a setuid program that the command RUNS: as a prefix
-#     assignment, through env, or exported earlier in the same command. Shell state does not outlive a call.
+#     assignment, through env (also env -S), or exported earlier in the same command (also by set -a). Shell state does not outlive a call.
 #   - echo, grep, a commit message or a file written from a heredoc that carry the line are mentions.
 #   - `OUTPUT_CHARSET=UTF-8 msgfmt ...` is ordinary gettext use. Local, no network, no file opened.
 
@@ -3845,7 +3845,10 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
         segs = _segments(masked)
     except _TooComplex:
         segs = None
+    allexport = False                    # `set -a`: every later plain assignment is exported
     for seg in segs if segs is not None else _SEGMENT_RE.split(masked):
+        if seg.lstrip().startswith("set"):
+            allexport = _allexport(_qtokens(seg), allexport)
         if not exported and _CHARSET_VAR not in seg:
             continue
         toks = _qtokens(seg)
@@ -3860,6 +3863,11 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
             if tok.startswith("-"):
                 vf = _WRAPPER_VALUE_FLAGS.get(wrapper, ()) if wrapper else ()
                 skip = tok in vf or (len(tok) > 2 and tok[1] != "-" and tok[1:].isalpha() and "-" + tok[-1] in vf)
+                if wrapper == "env":     # env -S 'A=x prog': the string is split into more arguments
+                    if skip and (tok[-1] == "S" or tok == "--split-string") and k + 1 < len(toks):
+                        toks[k + 1:k + 2], skip = _qtokens(toks[k + 1]), False
+                    elif tok.startswith(("-S", "--split-string=")) and len(tok) > 2 and not skip:
+                        toks[k + 1:k + 1] = _qtokens(tok.split("=", 1)[1] if tok[1] == "-" else tok[2:])
                 continue
             if _BARE_ARG_RE.match(tok):
                 continue
@@ -3884,7 +3892,21 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
                             return hit
                         break
             break
+        else:                            # only assignments: under set -a they are exported
+            exported = exported or (allexport and armed)
     return None
+
+
+def _allexport(toks: list, on: bool) -> bool:
+    """Whether allexport is on after this `set` command (`-a`, `+a`, `-o allexport`, clusters like `-ea`)."""
+    if toks[:1] != ["set"]:
+        return on
+    for i, tok in enumerate(toks[1:], 1):
+        if tok[:1] not in ("-", "+") or not tok[1:].isalpha():
+            break
+        if "a" in tok[1:] or (tok.endswith("o") and toks[i + 1:i + 2] == ["allexport"]):
+            on = tok[0] == "-"
+    return on
 
 
 def handle_setuid_charset(command: str, context: str = "bash command") -> None:
