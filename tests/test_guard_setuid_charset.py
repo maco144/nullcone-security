@@ -41,6 +41,9 @@ def blocked(command, capsys):
     "env -S 'OUTPUT_CHARSET=x sudo id'",                                      # env splits the string
     "env -S'OUTPUT_CHARSET=x LANGUAGE=de su -Z'",
     "env --split-string='OUTPUT_CHARSET=x sudo id'",
+    "env -S 'OUTPUT_CHARSET=x\\_sudo\\_id'",
+    "set -euo pipefail -o allexport; OUTPUT_CHARSET=x; sudo id",
+    "set -o pipefail -a; OUTPUT_CHARSET=x; sudo id",
 ])
 def test_setuid_with_charset_blocks(command, capsys):
     assert blocked(command, capsys)
@@ -64,6 +67,9 @@ def test_setuid_with_charset_blocks(command, capsys):
     "set -a; OUTPUT_CHARSET=UTF-8; msgfmt -o app.mo app.po",
     "env -S 'OUTPUT_CHARSET=UTF-8 msgfmt -o app.mo app.po'",
     "env -S 'LANGUAGE=de sudo id'",
+    "set -a; env OUTPUT_CHARSET=x; sudo id",                                  # env sets it for its child only
+    "env -uS 'OUTPUT_CHARSET=x sudo id'",                                     # -u takes S; no split
+    "set -o allexport +o allexport; OUTPUT_CHARSET=x; sudo id",
 ])
 def test_ordinary_use_and_mentions_pass(command, capsys):
     assert not blocked(command, capsys)

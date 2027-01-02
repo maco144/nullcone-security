@@ -3847,11 +3847,13 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
         segs = None
     allexport = False                    # `set -a`: every later plain assignment is exported
     for seg in segs if segs is not None else _SEGMENT_RE.split(masked):
-        if seg.lstrip().startswith("set"):
-            allexport = _allexport(_qtokens(seg), allexport)
-        if not exported and _CHARSET_VAR not in seg:
+        is_set = seg.lstrip().startswith("set")
+        if not exported and _CHARSET_VAR not in seg and not is_set:
             continue
         toks = _qtokens(seg)
+        if is_set and toks[:1] == ["set"]:
+            allexport = _allexport(toks[1:], allexport)
+            continue
         armed, wrapper, skip = exported, None, False
         for k, tok in enumerate(toks):
             if skip:
@@ -3864,10 +3866,14 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
                 vf = _WRAPPER_VALUE_FLAGS.get(wrapper, ()) if wrapper else ()
                 skip = tok in vf or (len(tok) > 2 and tok[1] != "-" and tok[1:].isalpha() and "-" + tok[-1] in vf)
                 if wrapper == "env":     # env -S 'A=x prog': the string is split into more arguments
-                    if skip and (tok[-1] == "S" or tok == "--split-string") and k + 1 < len(toks):
-                        toks[k + 1:k + 2], skip = _qtokens(toks[k + 1]), False
+                    # -uS: S is the name -u unsets. \_ is env's own separator.
+                    first = tok == "--split-string" or (tok[-1] == "S" and not any(
+                        "-" + c in vf for c in tok[1:-1]))
+                    if skip and first and k + 1 < len(toks):
+                        toks[k + 1:k + 2], skip = _qtokens(toks[k + 1].replace("\\_", " ")), False
                     elif tok.startswith(("-S", "--split-string=")) and len(tok) > 2 and not skip:
-                        toks[k + 1:k + 1] = _qtokens(tok.split("=", 1)[1] if tok[1] == "-" else tok[2:])
+                        val = tok.split("=", 1)[1] if tok[1] == "-" else tok[2:]
+                        toks[k + 1:k + 1] = _qtokens(val.replace("\\_", " "))
                 continue
             if _BARE_ARG_RE.match(tok):
                 continue
@@ -3893,19 +3899,24 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
                         break
             break
         else:                            # only assignments: under set -a they are exported
-            exported = exported or (allexport and armed)
+            exported = exported or (allexport and armed and wrapper is None)
     return None
 
 
-def _allexport(toks: list, on: bool) -> bool:
-    """Whether allexport is on after this `set` command (`-a`, `+a`, `-o allexport`, clusters like `-ea`)."""
-    if toks[:1] != ["set"]:
-        return on
-    for i, tok in enumerate(toks[1:], 1):
+def _allexport(args: list, on: bool) -> bool:
+    """Whether allexport is on after `set` with these arguments (`-a`, `+a`, `-o allexport`, `-euo x -a`)."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
         if tok[:1] not in ("-", "+") or not tok[1:].isalpha():
-            break
-        if "a" in tok[1:] or (tok.endswith("o") and toks[i + 1:i + 2] == ["allexport"]):
+            break                        # `--`, `-` or a positional parameter: no more options
+        if "a" in tok[1:]:
             on = tok[0] == "-"
+        if tok.endswith("o"):            # -o/+o takes the next word as an option name
+            i += 1
+            if args[i:i + 1] == ["allexport"]:
+                on = tok[0] == "-"
+        i += 1
     return on
 
 
