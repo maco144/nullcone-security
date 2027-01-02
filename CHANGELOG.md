@@ -2,7 +2,7 @@
 
 One line per version, newest first. Every change to `plugin/` gets a new version and a line here; see [Releases](README.md#releases).
 
-- 0.1.43 (2027-01-01): The OUTPUT_CHARSET rule also follows an export or `set -a` into a later `$(...)`, inside `{ ...; }`, `if`/`then` and loops, and into `bash -ac` or `bash -o allexport -c`.
+- 0.1.43 (2027-01-01): The OUTPUT_CHARSET rule also follows an export or `set -a` into a later `$(...)`, inside `{ ...; }`, `if`/`then` and loops, and into `bash -ac` or `bash -o allexport -c`. A command whose `$(...)` nesting is too large to read in 1 MB or one second is blocked when it sets OUTPUT_CHARSET and names such a program.
 - 0.1.42 (2027-01-01): The OUTPUT_CHARSET rule also blocks the variable set after `set -a` (which exports it) and set inside `env -S '...'`, before su, sudo or a similar program.
 - 0.1.41 (2027-01-01): More spellings of the two fetch-and-run rules are blocked when a skill loads: a paste link on gist.githubusercontent.com, and an encoded download written with `printf '%s'`, combined decode flags such as `base64 -di`, a shell named by its path, or the decoding wrapped in `bash -c "$(…)"`, `bash <(…)` or `eval "$(…)"`.
 - 0.1.40 (2027-01-01): A skill that only describes the password-protected-archive trick loads again. 0.1.39 refused two skills that detect malware and quote the pattern. The archive rule now blocks only a skill built to deliver: a linked program plus a password, the reader told to run it, a hidden command, "required before use" or steps per OS. All ten ClawHavoc skills found on skills.sh still block.

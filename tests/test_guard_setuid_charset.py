@@ -102,3 +102,44 @@ def test_handle_bash_blocks_before_any_lookup(monkeypatch, capsys):
         guard.handle_bash({"command": "OUTPUT_CHARSET=x LANGUAGE=de su -Z"})
     assert e.value.code == 2
     assert "OUTPUT_CHARSET" in capsys.readouterr().err
+
+
+def _nested(levels, tail):
+    """Each $( ) repeats the one before it 300 times: built out in full, 3 levels is 5 GB."""
+    cmd = "export OUTPUT_CHARSET=x; echo $(" + "a" * 200 + ")"
+    for i in range(levels):
+        cmd += " $(" + f"_NCSUB{i}_ " * 300 + ")"
+    return cmd + tail
+
+
+def _hook_under_memory_limit(command):
+    import json, resource, subprocess, sys
+
+    def cap():
+        resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+    hook = os.path.join(os.path.dirname(GUARD_PATH), "nullcone-hook.py")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NULLCONE_")}
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+    return subprocess.run([sys.executable, hook], input=json.dumps(payload), env=env, preexec_fn=cap,
+                          capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("levels", [3, 6])
+def test_nesting_too_large_to_read_fails_closed_in_bounded_memory(levels):
+    p = _hook_under_memory_limit(_nested(levels, "; su -Z"))
+    assert p.returncode == 2 and "nesting too large to" in p.stderr and "CVE-2026-136270" in p.stderr
+
+
+@pytest.mark.parametrize("levels", [3, 6])
+def test_nesting_too_large_to_read_without_a_setuid_program_passes(levels, capsys):
+    with pytest.raises(guard._CharsetUnreadable):        # the limit answers, not an out-of-memory error
+        guard._charset_setuid(_nested(levels, "; msgfmt x.po"))
+    assert not blocked(_nested(levels, "; msgfmt x.po"), capsys)
+    p = _hook_under_memory_limit(_nested(levels, ""))
+    assert p.returncode == 0, p.stderr
+
+
+def test_time_limit_fails_closed(monkeypatch, capsys):
+    monkeypatch.setattr(guard, "_CHARSET_SECONDS", -1.0)
+    assert blocked("OUTPUT_CHARSET=$(cat x) LANGUAGE=de su -Z", capsys)
+    assert not blocked("OUTPUT_CHARSET=$(cat x) msgfmt x.po", capsys)

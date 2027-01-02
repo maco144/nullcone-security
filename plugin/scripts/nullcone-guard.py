@@ -3823,21 +3823,36 @@ _CHARSET_KEY_RE = re.compile(r"[\"']OUTPUT_CHARSET[\"']")
 _CHARSET_PROG_RE = re.compile(r"[\[(,]\s{0,8}[\"'](?:[\w./-]{0,60}/)?(su|sudo|sudoedit|passwd|chfn|chsh|newgrp"
                               r"|gpasswd|mount|umount|pkexec|fusermount3?)[\"']")
 _CHARSET_MAX = 256 * 1024
+_CHARSET_EXPAND_MAX = 4 * _CHARSET_MAX   # all $(...) bodies together, once expanded, at every depth
+_CHARSET_SECONDS = 1.0
+_CHARSET_UNREAD_RE = re.compile(r"(?<![\w.-])(?:[\w./-]{0,60}/)?(su|sudo|sudoedit|passwd|chfn|chsh|newgrp|gpasswd"
+                                r"|mount|umount|pkexec|fusermount3?)(?![\w.-])")
 _CHARSET_VAR = "OUTPUT_CHARSET="[:-1]    # not written as a quoted name: beside the list above, that is the
                                          # shape skill_scanner blocks in code, and this file is scanned too
 
 
+class _CharsetUnreadable(Exception):
+    """Reading the $(...) bodies would take more than _CHARSET_EXPAND_MAX bytes or _CHARSET_SECONDS."""
+
+
 def _charset_setuid(command: str, exported: bool = False, _depth: int = 0,
-                    allexport: bool = False) -> Optional[str]:
+                    allexport: bool = False, _budget: Optional[list] = None) -> Optional[str]:
     """The setuid program this command starts with OUTPUT_CHARSET set, or None.
-    allexport: `set -a` is on (every later plain assignment is exported)."""
+    allexport: `set -a` is on (every later plain assignment is exported).
+    Raises _CharsetUnreadable past the budget: [bytes of bodies still allowed, deadline]."""
     if (_CHARSET_VAR not in command and not exported) or len(command) > _CHARSET_MAX or _depth > _MAX_DEPTH:
         return None
+    if _budget is None:
+        _budget = [_CHARSET_EXPAND_MAX, time.monotonic() + _CHARSET_SECONDS]
     # _segments cuts at $( and `, which would split OUTPUT_CHARSET="$(...)" from the program it is for.
     # Each body becomes a placeholder, checked where it stands with the state at that point.
     bodies: list = []
 
     def restore(text: str) -> str:
+        # A literal _NCSUB0_ repeated in each body multiplies: size the text before building it.
+        _budget[0] -= len(text) + sum(len(_ref(r)) for r in _SUBST_REF_RE.finditer(text))
+        if _budget[0] < 0 or time.monotonic() > _budget[1]:
+            raise _CharsetUnreadable
         return _SUBST_REF_RE.sub(lambda m: _ref(m) or m.group(0), text)
 
     def _ref(m) -> str:                  # a literal _NCSUB7_ in the command is no body
@@ -3858,10 +3873,12 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0,
     except _TooComplex:
         segs = None
     for seg in segs if segs is not None else _SEGMENT_RE.split(masked):
+        if time.monotonic() > _budget[1]:
+            raise _CharsetUnreadable
         for ref in _SUBST_REF_RE.finditer(seg):      # these run before the segment's own command
             body = _ref(ref)
             hit = body and _charset_setuid(body[2:-1] if body.startswith("$(") else body[1:-1], exported,
-                                           _depth + 1, allexport)
+                                           _depth + 1, allexport, _budget)
             if hit:
                 return hit
         is_set = "set" in seg
@@ -3911,7 +3928,7 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0,
                         code = restore(toks[j + 1])
                         if base in _SHELLS:      # bash -ac / -o allexport -c: the inner shell starts with it on
                             flags = [t for t in toks[k + 1:j + 1] if not t.startswith("--")]
-                            hit = _charset_setuid(code, armed, _depth + 1, _allexport(flags, False))
+                            hit = _charset_setuid(code, armed, _depth + 1, _allexport(flags, False), _budget)
                         else:
                             prog = _CHARSET_PROG_RE.search(code)
                             hit = prog.group(1) if prog and (armed or _CHARSET_KEY_RE.search(code)) else None
@@ -3942,7 +3959,19 @@ def _allexport(args: list, on: bool) -> bool:
 
 
 def handle_setuid_charset(command: str, context: str = "bash command") -> None:
-    prog = _charset_setuid(_strip_data_heredocs(command))
+    command = _strip_data_heredocs(command)
+    try:
+        prog = _charset_setuid(command)
+    except _CharsetUnreadable:           # fail closed: nesting built to be too big to read, not ordinary use
+        prog = next((m.group(1) for m in _CHARSET_UNREAD_RE.finditer(command)), None)
+        if not prog:
+            return
+        print(f"NULLCONE BLOCK: {context} sets OUTPUT_CHARSET and names `{prog}` in $(...) nesting too large to\n"
+              f"  read, so it cannot be shown not to start `{prog}` with it (glibc root exploit CVE-2026-136270).\n"
+              "\nBLOCKED by Nullcone (https://nullcone.ai). "
+              "If this is intended (security research), the user can run it in their own terminal.",
+              file=sys.stderr)
+        sys.exit(2)
     if not prog:
         return
     print(
