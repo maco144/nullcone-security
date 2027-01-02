@@ -3817,6 +3817,8 @@ _SETUID_PROGRAMS = frozenset({"su", "sudo", "sudoedit", "passwd", "chfn", "chsh"
                               "mount", "umount", "pkexec", "fusermount", "fusermount3"})
 _EXPORTERS = frozenset({"export", "declare", "typeset", "readonly"})
 _SUBST_RE = re.compile(r"\$\([^()`]{0,4000}\)|`[^`]{0,4000}`")
+_SUBST_REF_RE = re.compile(r"_NCSUB(\d+)_")
+_LEAD_WORDS = frozenset({"{", "then", "do", "else", "builtin", "command"})
 _CHARSET_KEY_RE = re.compile(r"[\"']OUTPUT_CHARSET[\"']")
 _CHARSET_PROG_RE = re.compile(r"[\[(,]\s{0,8}[\"'](?:[\w./-]{0,60}/)?(su|sudo|sudoedit|passwd|chfn|chsh|newgrp"
                               r"|gpasswd|mount|umount|pkexec|fusermount3?)[\"']")
@@ -3825,32 +3827,49 @@ _CHARSET_VAR = "OUTPUT_CHARSET="[:-1]    # not written as a quoted name: beside 
                                          # shape skill_scanner blocks in code, and this file is scanned too
 
 
-def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Optional[str]:
-    """The setuid program this command starts with OUTPUT_CHARSET set, or None."""
+def _charset_setuid(command: str, exported: bool = False, _depth: int = 0,
+                    allexport: bool = False) -> Optional[str]:
+    """The setuid program this command starts with OUTPUT_CHARSET set, or None.
+    allexport: `set -a` is on (every later plain assignment is exported)."""
     if (_CHARSET_VAR not in command and not exported) or len(command) > _CHARSET_MAX or _depth > _MAX_DEPTH:
         return None
     # _segments cuts at $( and `, which would split OUTPUT_CHARSET="$(...)" from the program it is for.
-    masked, bodies = command, []
+    # Each body becomes a placeholder, checked where it stands with the state at that point.
+    bodies: list = []
+
+    def restore(text: str) -> str:
+        return _SUBST_REF_RE.sub(lambda m: _ref(m) or m.group(0), text)
+
+    def _ref(m) -> str:                  # a literal _NCSUB7_ in the command is no body
+        i = int(m.group(1))
+        return bodies[i] if i < len(bodies) else ""
+
+    def hide(m) -> str:
+        bodies.append(restore(m.group(0)))
+        return f"_NCSUB{len(bodies) - 1}_"
+
+    masked = command
     for _ in range(3):
-        found = _SUBST_RE.findall(masked)
-        if not found:
+        if not _SUBST_RE.search(masked):
             break
-        bodies += found
-        masked = _SUBST_RE.sub("_", masked)
-    for body in bodies:
-        hit = _charset_setuid(body[2:-1] if body.startswith("$(") else body[1:-1], exported, _depth + 1)
-        if hit:
-            return hit
+        masked = _SUBST_RE.sub(hide, masked)
     try:
         segs = _segments(masked)
     except _TooComplex:
         segs = None
-    allexport = False                    # `set -a`: every later plain assignment is exported
     for seg in segs if segs is not None else _SEGMENT_RE.split(masked):
-        is_set = seg.lstrip().startswith("set")
+        for ref in _SUBST_REF_RE.finditer(seg):      # these run before the segment's own command
+            body = _ref(ref)
+            hit = body and _charset_setuid(body[2:-1] if body.startswith("$(") else body[1:-1], exported,
+                                           _depth + 1, allexport)
+            if hit:
+                return hit
+        is_set = "set" in seg
         if not exported and _CHARSET_VAR not in seg and not is_set:
             continue
         toks = _qtokens(seg)
+        while toks[:1] and toks[0] in _LEAD_WORDS:   # `{ export ...`, `then set -a`, `command set -a`
+            del toks[0]
         if is_set and toks[:1] == ["set"]:
             allexport = _allexport(toks[1:], allexport)
             continue
@@ -3887,10 +3906,12 @@ def _charset_setuid(command: str, exported: bool = False, _depth: int = 0) -> Op
                 continue
             elif base in _SHELLS or _INTERP_RE.match(base.lower()):
                 for j in range(k + 1, len(toks) - 1):
-                    if toks[j] in _CODE_FLAGS or (base in _SHELLS and toks[j][:1] == "-" and toks[j][-1:] == "c"):
-                        code = toks[j + 1]
-                        if base in _SHELLS:
-                            hit = _charset_setuid(code, armed, _depth + 1)
+                    if toks[j] in _CODE_FLAGS or (base in _SHELLS and toks[j][:1] == "-" and toks[j][1:2] != "-"
+                                                    and toks[j][-1:] == "c"):
+                        code = restore(toks[j + 1])
+                        if base in _SHELLS:      # bash -ac / -o allexport -c: the inner shell starts with it on
+                            flags = [t for t in toks[k + 1:j + 1] if not t.startswith("--")]
+                            hit = _charset_setuid(code, armed, _depth + 1, _allexport(flags, False))
                         else:
                             prog = _CHARSET_PROG_RE.search(code)
                             hit = prog.group(1) if prog and (armed or _CHARSET_KEY_RE.search(code)) else None

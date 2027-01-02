@@ -44,6 +44,21 @@ def blocked(command, capsys):
     "env -S 'OUTPUT_CHARSET=x\\_sudo\\_id'",
     "set -euo pipefail -o allexport; OUTPUT_CHARSET=x; sudo id",
     "set -o pipefail -a; OUTPUT_CHARSET=x; sudo id",
+    "export OUTPUT_CHARSET=x; y=$(su -Z)",                                    # $(...) sees earlier state
+    "set -a; OUTPUT_CHARSET=x; y=$(sudo id)",
+    "set -a; y=$(OUTPUT_CHARSET=x; sudo id)",
+    "export OUTPUT_CHARSET=x; y=$(echo $(su -Z))",
+    "{ export OUTPUT_CHARSET=x; }; su -Z",                                    # inside { } and if
+    "{ set -a; }; OUTPUT_CHARSET=x; sudo id",
+    "if true; then set -a; fi; OUTPUT_CHARSET=x; sudo id",
+    "if true; then export OUTPUT_CHARSET=x; fi; su -Z",
+    "for i in 1; do set -a; done; OUTPUT_CHARSET=x; sudo id",
+    "command set -a; OUTPUT_CHARSET=x; sudo id",
+    "builtin set -a; OUTPUT_CHARSET=x; sudo id",
+    "bash -ac 'OUTPUT_CHARSET=x; sudo id'",                                   # allexport into bash -c
+    "bash -o allexport -c 'OUTPUT_CHARSET=x; sudo id'",
+    "bash --norc -a -c 'OUTPUT_CHARSET=x; sudo id'",
+    "bash -c 'export OUTPUT_CHARSET=x; y=$(su -Z)'",
 ])
 def test_setuid_with_charset_blocks(command, capsys):
     assert blocked(command, capsys)
@@ -70,6 +85,12 @@ def test_setuid_with_charset_blocks(command, capsys):
     "set -a; env OUTPUT_CHARSET=x; sudo id",                                  # env sets it for its child only
     "env -uS 'OUTPUT_CHARSET=x sudo id'",                                     # -u takes S; no split
     "set -o allexport +o allexport; OUTPUT_CHARSET=x; sudo id",
+    "y=$(sudo id); export OUTPUT_CHARSET=x",                                  # $(...) ran before the export
+    "y=$(sudo id); set -a; OUTPUT_CHARSET=x",
+    "bash -c 'OUTPUT_CHARSET=x; sudo id'",                                    # no allexport in bash
+    "bash -ac 'OUTPUT_CHARSET=x; msgfmt app.po'",
+    "{ set -a; set +a; }; OUTPUT_CHARSET=x; sudo id",
+    "OUTPUT_CHARSET=x _NCSUB9_ $(echo hi)",                                   # a literal placeholder
 ])
 def test_ordinary_use_and_mentions_pass(command, capsys):
     assert not blocked(command, capsys)
