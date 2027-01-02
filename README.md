@@ -52,6 +52,7 @@ plugin/                          what gets installed
   scripts/mcp-server.py          the tools
   skills/  agents/
 tests/                           python3 -m pytest tests (run on 3.9, the oldest the guide names, and 3.12)
+                                 each pull request runs it on both; scripts/live_check.py runs daily (.github/workflows/)
                                  speed targets alone: python3 -m pytest tests --speed
 scripts/update_tlds.py           refreshes the domain endings and the Public Suffix List before a release
 scripts/live_check.py            fails if the live list stops blocking the guide's examples
